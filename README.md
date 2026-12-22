@@ -1,1 +1,21 @@
-# flight-route-observations
+# Flight route observations
+
+[Daily job](https://github.com/cargomapper/flight-route-observations/actions/workflows/observe.yml) · [Results](https://github.com/cargomapper/flight-route-observations/releases/tag/rolling)
+
+Historical research only. Aircraft type does not establish cargo configuration, operator, payload, flight permissions or future route suitability. Never use these tracks for navigation or dispatch.
+
+## Data
+
+Derived from [adsb.lol daily archives](https://www.adsb.lol/docs/open-data/historical) under [Open Database License 1.0](https://opendatacommons.org/licenses/odbl/1-0/). The derived databases are available under the same license. Airport coordinates come from [OurAirports](https://ourairports.com/data/) public domain data.
+
+The workflow runs at 06:17 UTC. It collects the last two completed UTC days if missing and checks up to seven days of observations. Dated releases hold daily records. The rolling release includes status.json and routes.json.gz. Check the newest day before using results. A failed job may leave an older report online.
+
+Each key combines the departure IATA code, arrival IATA code and ICAO aircraft type in that order. Distances are nautical miles. Time is measured between observed ground positions bracketing the airborne segment and includes uncertainty at both ends. It does not measure gate-to-gate time. The example is a simplified sequence of observed latitude and longitude pairs from a single flight. Its distance can differ from the group median.
+
+## Selection
+
+The processor looks for ground detections near both airports and rejects interruptions, implausible speeds, excessive detours and gaps over five minutes. It misses flights crossing UTC midnight and areas with sparse surface coverage. It requires three or more observations on at least two days within 7% of median distance and 20% of median time. Similar distances can still follow different paths. Review the geometry before reuse.
+
+## Testing
+
+Run `python3 -m unittest -v` offline. Running `python3 observe.py` downloads several GB per missing day and writes the local reports. No customer data or credentials are required.
