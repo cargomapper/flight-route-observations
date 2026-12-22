@@ -1,0 +1,42 @@
+name: East Asia route evidence
+on:
+  push:
+    branches: [main]
+    paths: [bridges.py, asia.py, test_asia.py, .github/workflows/asia.yml]
+  schedule:
+    - cron: '17 8 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: asia-evidence
+  cancel-in-progress: true
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest -v
+      - name: Restore evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view asia >/dev/null 2>&1; then
+            gh release download asia -p asia-days.json.gz
+          fi
+      - run: python3 -u asia.py
+      - name: Publish review data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view asia >/dev/null 2>&1; then
+            gh release create asia --latest=false --title 'East Asia historical observations' --notes 'Historical review only. Amber gap bridges are great-circle estimates. Derived from https://www.adsb.lol/ under https://opendatacommons.org/licenses/odbl/1-0/ with OurAirports coordinates.'
+          fi
+          gh release upload asia asia-days.json.gz asia.json.gz asia.geojson --clobber
+          gh release download asia --dir verify
+          cmp asia.geojson verify/asia.geojson
+          cmp asia.json.gz verify/asia.json.gz
+          cmp asia-days.json.gz verify/asia-days.json.gz
