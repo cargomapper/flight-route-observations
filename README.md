@@ -20,7 +20,9 @@ Each key combines the departure IATA code, arrival IATA code and ICAO aircraft t
 
 ## Selection
 
-The processor looks for ground detections near both airports and rejects interruptions, implausible speeds, excessive detours and gaps over five minutes. It misses flights crossing UTC midnight and areas with sparse surface coverage. It requires three or more observations on at least two days within 7% of median distance and 20% of median time. Similar distances can still follow different paths. Review the geometry before reuse.
+The processor looks for ground detections near both airports and rejects interruptions, implausible speeds, excessive detours and gaps over five minutes. New daily files also check the previous UTC archive for departures still airborne at midnight. A join requires matching aircraft identifiers and type, a continuous timeline and the usual full-track checks. Overnight observations count on the arrival day. Older daily files are unchanged. Sparse surface coverage or long tracking gaps can still prevent detection.
+
+The job summary prioritizes international routes using OurAirports country codes and reports observed distances and durations separately by direction and aircraft type. The large-aircraft watchlist also shows up to 12 unqualified pairs per type for monitoring only. No watchlist track is promoted to the rolling route file. It requires three or more observations on at least two days within 7% of median distance and 20% of median time. Similar distances can still follow different paths. Review the geometry before reuse.
 
 ## Testing
 

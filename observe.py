@@ -1,5 +1,7 @@
 """Generate historical research candidates from adsb.lol daily archives."""
 import csv
+import os
+from overnight import split_at_midnight, join_boundary
 import datetime as dt
 import gzip
 import io
@@ -30,12 +32,14 @@ def nm(a, b):
     return 6880.13 * math.asin(math.sqrt(min(1, h)))
 
 
-def airports(stream):
+def airports(stream, countries=None):
     grid = defaultdict(list)
     for row in csv.DictReader(stream):
         code = row['iata_code']
         if row['type'] in ('large_airport','medium_airport','small_airport') and re.fullmatch('[A-Z]{3}', code):
             y, x = float(row['latitude_deg']), float(row['longitude_deg'])
+            if countries is not None and row.get('iso_country'):
+                countries[code] = row['iso_country']
             grid[math.floor(y), math.floor(x)].append((code, (y,x)))
     return grid
 
@@ -99,7 +103,7 @@ def legs(doc, grid):
             chain = []
 
 
-def scan(file,grid):
+def scan(file,grid,midnight=None,tails=None,collect_tails=False):
     counts = Counter()
     groups = defaultdict(list)
     with tarfile.open(fileobj=file,mode='r|*',bufsize=1024**2) as archive:
@@ -120,6 +124,21 @@ def scan(file,grid):
                 doc = json.loads(data)
                 if doc.get('t') in TYPES:
                     counts['matched'] += 1
+                    if midnight is not None:
+                        identity = (member.name.split('/')[-1],doc['t'])
+                        if collect_tails:
+                            tail = split_at_midnight(doc, midnight, True)
+                            if tail:
+                                tails[identity] = tail
+                            continue
+                        tail = tails.pop(identity, None)
+                        if tail:
+                            joined = join_boundary(doc, midnight, tail)
+                            if joined:
+                                for key,sample in legs(joined,grid):
+                                    groups[key].append(sample)
+                                    counts['overnight'] += 1
+                                    counts['observations'] += 1
                     for key,sample in legs(doc,grid):
                         groups[key].append(sample)
                         counts['observations'] += 1
@@ -127,7 +146,7 @@ def scan(file,grid):
                 counts['malformed'] += 1
             if counts['traces']%10000==0:
                 print(dict(counts),flush=True)
-    if not groups or counts['malformed'] > .01*counts['traces']:
+    if (not groups and not collect_tails) or not counts["matched"] or counts['malformed'] > .01*counts['traces']:
         raise ValueError(dict(counts))
     return groups,counts
 
@@ -187,32 +206,83 @@ def write(path,data):
         json.dump(data,f,separators=(',',':'),allow_nan=False)
 
 
+HEAVY = set('B742 B744 B748 B77L B772 B77W B763 B762 MD11 A306 A332 A333 IL76 A124'.split())
+
+def summary(days,result,overnight,countries=None):
+    countries = countries or {}
+    def international(key):
+        a,b,_ = key.split('-')
+        return a in countries and b in countries and countries[a]!=countries[b]
+    pool = Counter()
+    for groups in days.values():
+        for key, samples in groups.items():
+            if key.split('-')[-1] in HEAVY:
+                pool[key] += len(samples)
+    lines = ['## Large aircraft • historical review only',
+             'Aircraft type does not establish a cargo flight. Times are observed minutes, not block times.',
+             f'Overnight observations across all types in upgraded daily files: {overnight}.',
+             '', '|Direction and type|Samples|Days|Median NM|Minutes|',
+             '|---|---:|---:|---:|---:|']
+    for key in sorted(pool,key=lambda k:(not international(k),not k.split('-')[-1].startswith('B74'),-pool[k],k)):
+        if key in result:
+            r = result[key]
+            lines.append(f"|{key}|{r['samples']}|{len(r['dates'])}|{r['median_nm']}|{r['median_minutes']}|")
+    lines += ['', '### Watchlist • insufficient evidence, excluded from routes',
+              'Counts below are observations before consistency checks.']
+    for plane in sorted(HEAVY):
+        items = [f'{k[:7]} ({n})' for k,n in sorted(pool.items(),key=lambda i:(not international(i[0]),-i[1],i[0])) if k.endswith('-'+plane) and k not in result]
+        if items:
+            lines.append('- '+plane+' '+', '.join(items[:12]))
+    lines += ['', '### Other international routes for review',
+              'Selected aircraft types, up to 60 repeated observations by route and type.',
+              '', '|Direction and type|Samples|Days|Median NM|Minutes|',
+              '|---|---:|---:|---:|---:|']
+    other = [k for k in result if international(k) and k.endswith(('-B738','-B733','-B734','-B752','-A320','-A321','-AT72'))]
+    for k in sorted(other,key=lambda k:(-result[k]['samples'],k))[:60]:
+        r=result[k]
+        lines.append(f"|{k}|{r['samples']}|{len(r['dates'])}|{r['median_nm']}|{r['median_minutes']}|")
+    return '\n'.join(lines)+'\n'
+
 def main():
     end = dt.datetime.now(dt.timezone.utc).date()-dt.timedelta(days=1)
     days = {}
+    overnight = 0
     for i in range(7):
         name = str(end-dt.timedelta(days=i))
         path = Path(name+'.json.gz')
         if path.exists():
             with gzip.open(path,'rt') as f:
-                days[name] = json.load(f)['routes']
+                daily = json.load(f)
+                days[name] = daily['routes']
+                overnight += daily['counts'].get('overnight',0)
+    countries = {}
     with urllib.request.urlopen('https://raw.githubusercontent.com/davidmegginson/ourairports-data/main/airports.csv',timeout=90) as f:
-        grid = airports(io.StringIO(f.read().decode('utf-8-sig')))
+        grid = airports(io.StringIO(f.read().decode('utf-8-sig')),countries)
     if sum(map(len,grid.values())) < 5000:
         raise ValueError('Incomplete airport index')
     for day in (end,end-dt.timedelta(days=1)):
         name = str(day)
         if name in days:
             continue
+        # Re-read just the previous archive, never persist aircraft IDs.
+        midnight = dt.datetime.combine(day,dt.time(),tzinfo=dt.timezone.utc).timestamp()
+        tails = {}
+        with tempfile.TemporaryFile() as prev:
+            previous_tag = fetch(day-dt.timedelta(days=1),prev)
+            scan(prev,grid,midnight,tails,True)
         with tempfile.TemporaryFile() as tmp:
             tag = fetch(day,tmp)
-            days[name],counts = scan(tmp,grid)
+            days[name],counts = scan(tmp,grid,midnight,tails)
+        overnight += counts['overnight']
         print(tag,dict(counts),flush=True)
-        write(name+'.json.gz',dict(source=SOURCE,license=LICENSE,tag=tag,counts=counts,routes=days[name]))
+        write(name+'.json.gz',dict(source=SOURCE,license=LICENSE,tag=tag,previous_tag=previous_tag,counts=counts,routes=days[name]))
     result = candidates(days)
     status = dict(source=SOURCE,license=LICENSE,review_only=True,days=sorted(days),
                   observations=sum(len(g) for d in days.values() for g in d.values()),
                   candidates=len(result),by_type=Counter(k.split('-')[-1] for k in result))
+    if os.getenv('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+            f.write(summary(days,result,overnight,countries))
     print(status,flush=True)
     Path('status.json').write_text(json.dumps(status,indent=2)+'\n')
     write('routes.json.gz',dict(**status,routes=result))
