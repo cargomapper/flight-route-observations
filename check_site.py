@@ -24,7 +24,7 @@ def read(path):
             with request.build_opener(SameHost).open(req,timeout=18) as res:
                 if res.status!=200 or res.geturl()!=BASE+path:
                     raise ValueError('Unexpected HTTP status or redirect')
-                if 'noindex' in res.headers.get('X-Robots-Tag','').lower():
+                if path not in ('/robots.txt','/sitemap.xml') and 'noindex' in res.headers.get('X-Robots-Tag','').lower():
                     raise ValueError('Header prevents indexing')
                 return res.read(4000000).decode('utf-8-sig')
         except OSError:
