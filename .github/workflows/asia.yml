@@ -28,6 +28,8 @@ jobs:
             gh release download asia -p asia-days.json.gz
           fi
       - run: python3 -u asia.py
+        env:
+          GH_TOKEN: ${{ github.token }}
       - name: Publish review data
         env:
           GH_TOKEN: ${{ github.token }}

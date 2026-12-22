@@ -176,7 +176,10 @@ def fetch(day, target):
     for channel in ('prod','staging'):
         tag = f'v{day:%Y.%m.%d}-planes-readsb-{channel}-0'
         try:
-            with urllib.request.urlopen(f'https://api.github.com/repos/{repo}/releases/tags/{tag}',timeout=60) as f:
+            req=urllib.request.Request(f'https://api.github.com/repos/{repo}/releases/tags/{tag}')
+            if os.environ.get('GITHUB_ACTIONS') and os.environ.get('GH_TOKEN'):
+                req.add_unredirected_header('Authorization','Bearer '+os.environ['GH_TOKEN'])
+            with urllib.request.urlopen(req,timeout=60) as f:
                 items = json.load(f)['assets']
         except urllib.error.HTTPError as error:
             if error.code==404:
