@@ -32,3 +32,9 @@ class Atlantic(unittest.TestCase):
         rows=flight()
         rows[90][3]='ground'
         self.assertFalse(run(rows))
+
+    def test_prefer_touchdown(self):
+        rows=flight()
+        rows.insert(-1,[21595,30,-69.99,300,150,270,0])
+        self.assertTrue(run(rows)[0][1]['complete'])
+        self.assertFalse(run(rows[:-1])[0][1]['complete'])

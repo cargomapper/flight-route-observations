@@ -55,7 +55,9 @@ def evidence(rows,a,b):
         segments[-1].append((t,round(y,3),round(x,3)))
         last=(t,y,x,0 if h=='ground' else h)
     if minimum>direct*1.35 or missing>duration*.75: return
+    # Require Atlantic longitude passage in the east/west direction.
     if min(a[2][1],b[2][1])<-120 and max(r[1] for r in rows)>82: return
+    if any(abs(u[2]-v[2])>110 for u,v in zip(rows,rows[1:])): return
     paths=[]
     for seg in segments:
         if len(seg)<2: continue
@@ -65,6 +67,7 @@ def evidence(rows,a,b):
         out.append(seg[-1])
         paths.append([list(r[1:]) for r in out])
     if not paths or (missing and len(paths)<2): return
+    if nm(paths[0][0],a[2])>3.2 or nm(paths[-1][-1],b[2])>3.2: return
     ground=rows[0][3]==rows[-1][3]=='ground'
     complete=not missing and ground
     return dict(region=region,minutes=round(duration/60,1),ground=ground,complete=complete,
@@ -75,7 +78,8 @@ def process(doc,grid,prior,cut):
     # State stays on the runner. A low approach, a landing or a leg marker ends continuity.
     chain=prior
     base=doc['timestamp']
-    for r in doc['trace']:
+    trace=doc['trace']
+    for i,r in enumerate(trace):
         t,y,x,h=base+r[0],r[1],r[2],r[3]
         if not cut<=t<cut+86400: continue
         if h!='ground' and (not isinstance(h,(int,float)) or not math.isfinite(h)):
@@ -88,6 +92,16 @@ def process(doc,grid,prior,cut):
             dest=endpoint(grid,row)
             if dest:
                 if chain and t-chain[0][0]>=10800:
+                    # Prefer a real touchdown over a preceding position on final approach.
+                    if h!='ground':
+                        for later in trace[i+1:i+121]:
+                            if later[0]-r[0]>180 or later[6]&2: break
+                            if later[3]=='ground':
+                                if nm(dest[2],later[1:3])<=3:
+                                    chain.append(row)
+                                    dest=None
+                                break
+                        if dest is None: continue
                     origin=endpoint(grid,chain[0])
                     if origin:
                         result=evidence(chain+[row],origin,dest)
@@ -107,6 +121,10 @@ def read_day(stream,grid,carry,cut):
                 with gzip.GzipFile(fileobj=io.BytesIO(tar.extractfile(m).read())) as f:
                     data=f.read(32000001)
                 if len(data)>32000000: continue
+                # Skip decoding the very large trace array when the header rules out a type.
+                header=data[:512].split(b'"trace"',1)[0]
+                plane=re.search(rb'"t"\s*:\s*"([A-Z0-9]{2,4})"',header)
+                if plane and plane.group(1).decode() not in PLANES: continue
                 doc=json.loads(data)
                 if doc.get('t') not in PLANES: continue
                 count['matched']+=1
@@ -152,7 +170,8 @@ def main():
     if cache.exists():
         with gzip.open(cache) as f:
             days={k:v for k,v in json.load(f).items() if 0<=(end-dt.date.fromisoformat(k)).days<30}
-    for i in (2,1,0):
+    # Retain historical daily results. Always rescan the prior UTC day for carry.
+    for i in ((1,0) if str(end-dt.timedelta(days=1)) in days else (2,1,0)):
         day=end-dt.timedelta(days=i)
         with tempfile.TemporaryFile() as f:
             print('Reading',day,flush=True)
@@ -162,12 +181,23 @@ def main():
                 raise
             cut=dt.datetime.combine(day,dt.time(),tzinfo=dt.timezone.utc).timestamp()
             groups,carry=read_day(f,grid,carry,cut)
-            if i<2: days[str(day)]=groups
+            if i==0 or i==1 and str(day) not in days: days[str(day)]=groups
     result=report(days)
     write(cache,days)
     write('atlantic.json.gz',result)
     with gzip.open(cache) as f,gzip.open('atlantic.json.gz') as g:
         if report(json.load(f))!=json.load(g): raise ValueError('Mismatch')
+    features=[]
+    for key,v in result['routes'].items():
+        a,b,plane=key.split('-')
+        e=v['example']
+        features.append(dict(type='Feature',properties=dict(origin=a,destination=b,aircraft=plane,
+            date=v['example_day'],review_only=True,complete=e['complete'],qualified=v['qualified'],
+            gap_minutes=e['missing_minutes'],observations=v['observations'],
+            median_nm=v['median_nm'],median_minutes=v['median_minutes']),
+            geometry=dict(type='MultiLineString',coordinates=[[[x,y] for y,x in part] for part in e['segments']])))
+    Path('atlantic.geojson').write_text(json.dumps(dict(type='FeatureCollection',features=features,
+        source=SOURCE,license=LICENSE),allow_nan=False,separators=(',',':')))
     lines=['## Atlantic historical observations','Review only. Gaps are omitted. No aircraft configuration inferred.']
     for region in ('NA','SA'):
         items=[(k,v) for k,v in result['routes'].items() if v['region']==region]

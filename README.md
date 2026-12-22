@@ -27,3 +27,17 @@ The job summary prioritizes international routes using OurAirports country codes
 ## Testing
 
 Run `python3 -m unittest -v` offline. Running `python3 observe.py` downloads several GB per missing day and writes the local reports. No customer data or credentials are required.
+
+## Atlantic evidence
+
+[Daily run](https://github.com/cargomapper/flight-route-observations/actions/workflows/atlantic.yml) • [Download review layers](https://github.com/cargomapper/flight-route-observations/releases/tag/atlantic)
+
+The independent job checks long international sectors in both directions between the Americas and Europe, Africa or western Asia. It uses OurAirports continent codes, endpoint longitude limits and a minimum direct distance of 1,800 NM. These are geographic filters. The tracks do not prove a specific oceanic clearance, operator, cargo configuration, route approval or nonstop operation.
+
+The initial pass checks two UTC arrival days and reads one extra day for overnight flights. Subsequent runs retain up to 30 days. Incomplete reception may hide intermediate landings. Airport proximity can be inferred from low-altitude positions and is labelled separately. The detector splits stale positions or reporting gaps over five minutes, rejects long gaps outside cruise or over six hours and avoids joining across explicit leg changes.
+
+- atlantic-days.json.gz contains daily samples grouped by ordered airport pair and ICAO type. Coordinates are latitude then longitude.
+- atlantic.json.gz is a review list. Only repeated ground-to-ground observations with no flagged gaps contribute to medians. Three consistent tracks on two days are required. Minutes are elapsed observations, not gate times. Segment lengths exclude gaps.
+- atlantic.geojson contains a single example per combination as separate LineStrings within each MultiLineString, longitude first. Do not connect separate segments or infer distances across them. A qualified example is still historical research only.
+
+Data from adsb.lol under ODbL 1.0 and public-domain OurAirports. No writes to fares, flight plans or commercial airport availability.
