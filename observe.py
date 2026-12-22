@@ -134,7 +134,7 @@ def scan(file,grid):
 
 def candidates(days):
     pool = defaultdict(list)
-    for day,groups in days.items():
+    for day,groups in sorted(days.items(), reverse=True):
         for key,rows in groups.items():
             pool[key].extend((day,*row) for row in rows)
     result = {}
