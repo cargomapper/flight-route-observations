@@ -1,0 +1,19 @@
+name: Public site health
+on:
+  push:
+    branches: [main]
+    paths: [check_site.py, .github/workflows/site-health.yml]
+  schedule:
+    - cron: '37 5 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 check_site.py
