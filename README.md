@@ -41,3 +41,7 @@ The initial pass checks two UTC arrival days and reads one extra day for overnig
 - atlantic.geojson contains a single example per combination as separate LineStrings within each MultiLineString, longitude first. Do not connect separate segments or infer distances across them. A qualified example is still historical research only.
 
 Data from adsb.lol under ODbL 1.0 and public-domain OurAirports. No writes to fares, flight plans or commercial airport availability.
+
+### Airport confidence and timing
+
+Only observations with ground positions at both airports can enter the Atlantic map or summary. Low-level inferred endpoints are quarantined in the raw daily file for investigation. The separate elapsed_minutes field is the median interval between ground detections for at least three examples on two days within 10% of the group median. This may include a hidden stop. It does not show flown distance, airborne time or block time. Never use it to automatically calculate payload, fuel or fares.

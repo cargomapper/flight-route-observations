@@ -143,9 +143,16 @@ def report(days):
     pool=defaultdict(list)
     for day,groups in sorted(days.items()):
         for k,rs in groups.items():
-            pool[k].extend((day,r) for r in rs)
+            # Approaches alone can confuse adjacent airports. Retain them only
+            # in the raw daily research file, never in the map layer.
+            for sample in rs:
+                if sample['ground']:
+                    pool[k].append((day,sample))
     routes={}
     for k,rows in sorted(pool.items()):
+        center=statistics.median(r['minutes'] for _,r in rows)
+        timed=[(day,r) for day,r in rows if abs(r['minutes']/center-1)<=.1]
+        repeated=len(timed)>=3 and len(set(day for day,r in timed))>=2
         whole=[(d,r) for d,r in rows if r['complete']]
         good=[]
         if whole:
@@ -155,6 +162,8 @@ def report(days):
         ready=len(good)>=3 and len(set(d for d,r in good))>=2
         d,r=min(good or rows,key=lambda z:(not z[1]['complete'],z[1]['missing_minutes'],not z[1]['ground']))
         routes[k]=dict(region=r['region'],observations=len(rows),full=len(whole),qualified=ready,
+            elapsed_minutes=round(statistics.median(r['minutes'] for _,r in timed),1) if repeated else None,
+            elapsed_samples=len(timed) if repeated else 0,
             median_nm=round(statistics.median(x['observed_nm'] for _,x in good),1) if ready else None,
             median_minutes=round(statistics.median(x['minutes'] for _,x in good),1) if ready else None,
             example_day=d,example=r)
@@ -171,7 +180,10 @@ def main():
         with gzip.open(cache) as f:
             days={k:v for k,v in json.load(f).items() if 0<=(end-dt.date.fromisoformat(k)).days<30}
     # Retain historical daily results. Always rescan the prior UTC day for carry.
-    for i in ((1,0) if str(end-dt.timedelta(days=1)) in days else (2,1,0)):
+    window=(1,0) if str(end-dt.timedelta(days=1)) in days else (2,1,0)
+    if str(end) in days and len(window)==2:
+        window=()
+    for i in window:
         day=end-dt.timedelta(days=i)
         with tempfile.TemporaryFile() as f:
             print('Reading',day,flush=True)
@@ -194,17 +206,18 @@ def main():
         features.append(dict(type='Feature',properties=dict(origin=a,destination=b,aircraft=plane,
             date=v['example_day'],review_only=True,complete=e['complete'],qualified=v['qualified'],
             gap_minutes=e['missing_minutes'],observations=v['observations'],
+            elapsed_minutes=v['elapsed_minutes'],elapsed_samples=v['elapsed_samples'],
             median_nm=v['median_nm'],median_minutes=v['median_minutes']),
             geometry=dict(type='MultiLineString',coordinates=[[[x,y] for y,x in part] for part in e['segments']])))
     Path('atlantic.geojson').write_text(json.dumps(dict(type='FeatureCollection',features=features,
         source=SOURCE,license=LICENSE),allow_nan=False,separators=(',',':')))
-    lines=['## Atlantic historical observations','Review only. Gaps are omitted. No aircraft configuration inferred.']
+    lines=['## Atlantic historical observations','Review only. Ground sightings at both ends. Gaps are omitted. Elapsed times can include unseen stops. No aircraft configuration inferred.']
     for region in ('NA','SA'):
         items=[(k,v) for k,v in result['routes'].items() if v['region']==region]
         lines.append(f"### {region} • {len(items)} combinations, {sum(v['qualified'] for k,v in items)} repeated complete tracks")
-        lines+=['|Direction and type|Reports|Complete|Example gap (min)|','|---|---:|---:|---:|']
+        lines+=['|Direction and type|Reports|Complete|Example gap (min)|Repeated elapsed (min)|','|---|---:|---:|---:|---:|']
         for k,v in sorted(items,key=lambda p:(not p[1]['qualified'],not p[0].endswith(('B744','B748','B77L','B763','A332')), -p[1]['observations']))[:40]:
-            lines.append(f"|{k}|{v['observations']}|{v['full']}|{v['example']['missing_minutes']}|")
+            lines.append(f"|{k}|{v['observations']}|{v['full']}|{v['example']['missing_minutes']}|{v['elapsed_minutes'] or '—'}|")
     print('\n'.join(lines))
     if os.getenv('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f: f.write('\n'.join(lines)+'\n')

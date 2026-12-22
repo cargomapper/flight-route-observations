@@ -38,3 +38,14 @@ class Atlantic(unittest.TestCase):
         rows.insert(-1,[21595,30,-69.99,300,150,270,0])
         self.assertTrue(run(rows)[0][1]['complete'])
         self.assertFalse(run(rows[:-1])[0][1]['complete'])
+
+    def test_quarantine_and_elapsed(self):
+        rows=flight()
+        k,r=run(rows[:60]+rows[120:])[0]
+        self.assertFalse(report({'a':{k:[dict(r,ground=False)]}})['routes'])
+        self.assertIsNone(report({'a':{k:[r,r,r]}})['routes'][k]['elapsed_minutes'])
+        v=report({'a':{k:[r,r]},'b':{k:[r,dict(r,minutes=700)]}})['routes'][k]
+        self.assertEqual(v['elapsed_minutes'],360)
+        self.assertEqual(v['elapsed_samples'],3)
+        self.assertIsNone(v['median_nm'])
+        self.assertFalse(v['qualified'])
