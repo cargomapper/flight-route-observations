@@ -2,7 +2,7 @@ name: Atlantic route evidence
 on:
   push:
     branches: [main]
-    paths: [atlantic.py, test_atlantic.py, .github/workflows/atlantic.yml]
+    paths: [bridges.py, atlantic.py, test_atlantic.py, .github/workflows/atlantic.yml]
   schedule:
     - cron: '37 7 * * *'
   workflow_dispatch:
@@ -35,8 +35,9 @@ jobs:
           if ! gh release view atlantic >/dev/null 2>&1; then
             gh release create atlantic --latest=false --title 'Atlantic historical observations' --notes 'Historical review only. Segments must remain separate. Derived from https://www.adsb.lol/ under https://opendatacommons.org/licenses/odbl/1-0/ with OurAirports coordinates.'
           fi
-          gh release upload atlantic atlantic-days.json.gz atlantic.json.gz atlantic.geojson --clobber
+          gh release upload atlantic atlantic-days.json.gz atlantic.json.gz atlantic.geojson atlantic-estimates.geojson --clobber
           gh release download atlantic --dir verify
+          cmp atlantic-estimates.geojson verify/atlantic-estimates.geojson
           cmp atlantic.geojson verify/atlantic.geojson
           cmp atlantic.json.gz verify/atlantic.json.gz
           cmp atlantic-days.json.gz verify/atlantic-days.json.gz

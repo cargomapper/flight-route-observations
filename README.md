@@ -45,3 +45,13 @@ Data from adsb.lol under ODbL 1.0 and public-domain OurAirports. No writes to fa
 ### Airport confidence and timing
 
 Only observations with ground positions at both airports can enter the Atlantic map or summary. Low-level inferred endpoints are quarantined in the raw daily file for investigation. The separate elapsed_minutes field is the median interval between ground detections for at least three examples on two days within 10% of the group median. This may include a hidden stop. It does not show flown distance, airborne time or block time. Never use it to automatically calculate payload, fuel or fares.
+
+## East Asia departures and estimated connections
+
+[East Asia data](https://github.com/cargomapper/flight-route-observations/releases/tag/asia) • [Atlantic data](https://github.com/cargomapper/flight-route-observations/releases/tag/atlantic)
+
+The East Asia job runs at 08:17 UTC. It collects outbound legs from HKG, PVG, TSN and SZX to airports coded EU by continent or US by country in OurAirports. Anchorage counts as a US arrival. A detected landing ends the leg. There is no assumption of onward service. Empty results mean no qualifying observations, not that no service exists. The first run uses two UTC arrival days and a lead-in day. Up to 30 days are retained.
+
+In asia.geojson and atlantic-estimates.geojson, filter on kind. Each ordered airport pair and aircraft type has one observed example and, where needed, a separate estimated great circle feature connecting successive observed segments. Points are longitude first. The Pacific date line is split for display. Show observed lines in teal and estimated lines dashed in amber. Both features share metadata. Count once per key and do not add their totals together. observed_nm is measured from the recorded portions, estimated_gap_nm is the sum of shortest arcs across gaps and example_total_nm combines those two components. These estimates can miss detours and stops. They never qualify a sample as complete, feed measured medians or change prices. The original Atlantic file still omits gaps.
+
+Daily files contain observations only. Coordinates there are latitude first. Source and licence match the Atlantic evidence. Ground matches are required. No links are inferred before the first or after the last recorded position. A missing aircraft signal cannot establish actual routing, aircraft configuration or availability.

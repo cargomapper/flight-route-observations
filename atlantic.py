@@ -199,6 +199,8 @@ def main():
     write('atlantic.json.gz',result)
     with gzip.open(cache) as f,gzip.open('atlantic.json.gz') as g:
         if report(json.load(f))!=json.load(g): raise ValueError('Mismatch')
+    from bridges import save
+    save(result,"atlantic-estimates.geojson")
     features=[]
     for key,v in result['routes'].items():
         a,b,plane=key.split('-')
