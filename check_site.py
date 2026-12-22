@@ -63,7 +63,7 @@ def audit():
     rules=robotparser.RobotFileParser()
     rules.parse(read('/robots.txt').splitlines())
     urls = [e.text for e in ElementTree.fromstring(read('/sitemap.xml')).findall('.//{*}loc')]
-    if len(set(urls))!=len(urls) or not {BASE+'/',BASE+WEIGHT}<=set(urls) or len(urls)<11:
+    if len(set(urls))!=len(urls) or not {BASE+'/',BASE+WEIGHT}<=set(urls) or len(urls)<64:
         raise ValueError('Missing or duplicated sitemap entries')
     if len(urls)>200 or any(not u.startswith(BASE+'/') for u in urls):
         raise ValueError('Unexpected sitemap scope')
