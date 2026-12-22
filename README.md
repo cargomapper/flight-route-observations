@@ -4,6 +4,12 @@
 
 Historical research only. Aircraft type does not establish cargo configuration, operator, payload, flight permissions or future route suitability. Never use these tracks for navigation or dispatch.
 
+## Planning a shipment?
+
+[CargoMapper’s airport and route guides](https://cargo-mapper.com/freight-tools?utm_source=github&utm_medium=referral&utm_campaign=route_guides) cover cargo handover and questions to ask an operator. You can also [compare freighter weights](https://cargo-mapper.com/compare-freighters?utm_source=github&utm_medium=referral&utm_campaign=freighters) and [calculate chargeable weight](https://cargo-mapper.com/air-freight-chargeable-weight-calculator?utm_source=github&utm_medium=referral&utm_campaign=weight). These free tools run separately from the historical data here. This repository does not change commercial quotes.
+
+[Public website checks](https://github.com/cargomapper/flight-route-observations/actions/workflows/site-health.yml) run independently of flight data collection.
+
 ## Data
 
 Derived from [adsb.lol daily archives](https://www.adsb.lol/docs/open-data/historical) under [Open Database License 1.0](https://opendatacommons.org/licenses/odbl/1-0/). The derived databases are available under the same license. Airport coordinates come from [OurAirports](https://ourairports.com/data/) public domain data.
