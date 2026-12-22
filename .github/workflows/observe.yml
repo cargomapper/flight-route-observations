@@ -45,3 +45,9 @@ jobs:
           gh release upload rolling routes.json.gz status.json --clobber
           echo '### Historical observations' >> "$GITHUB_STEP_SUMMARY"
           sed 's/^/    /' status.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify published report against daily observations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download rolling --dir published -p routes.json.gz -p status.json
+          python3 verify.py
