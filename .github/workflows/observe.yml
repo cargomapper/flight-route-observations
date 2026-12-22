@@ -1,0 +1,47 @@
+name: Daily route observations
+on:
+  push:
+    branches: [main]
+    paths: [observe.py, test_observe.py, .github/workflows/observe.yml]
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: daily-observations
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest -v
+      - name: Restore recent observations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in {1..7}; do
+            day=$(date -u -d "$i days ago" +%F)
+            if gh release view "$day" >/dev/null 2>&1; then
+              gh release download "$day" -p "$day.json.gz"
+            fi
+          done
+      - run: python3 -u observe.py
+      - name: Publish open observations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view rolling >/dev/null 2>&1; then
+            gh release create rolling --title 'Historical observations' --notes 'Derived from https://www.adsb.lol/ under https://opendatacommons.org/licenses/odbl/1-0/ for historical review only.'
+          fi
+          for file in 20*.json.gz; do
+            day=${file%.json.gz}
+            if ! gh release view "$day" >/dev/null 2>&1; then
+              gh release create "$day" "$file" --latest=false --title "$day" --notes 'Historical data from https://www.adsb.lol/ under https://opendatacommons.org/licenses/odbl/1-0/'
+            fi
+          done
+          gh release upload rolling routes.json.gz status.json --clobber
+          echo '### Historical observations' >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^/    /' status.json >> "$GITHUB_STEP_SUMMARY"
