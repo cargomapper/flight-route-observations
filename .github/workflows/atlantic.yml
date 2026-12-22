@@ -1,0 +1,39 @@
+name: Atlantic route evidence
+on:
+  push:
+    branches: [main]
+    paths: [atlantic.py, test_atlantic.py, .github/workflows/atlantic.yml]
+  schedule:
+    - cron: '37 7 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: atlantic-evidence
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest -v
+      - name: Restore evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view atlantic >/dev/null 2>&1; then
+            gh release download atlantic -p atlantic-days.json.gz
+          fi
+      - run: python3 -u atlantic.py
+      - name: Publish review data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view atlantic >/dev/null 2>&1; then
+            gh release create atlantic --latest=false --title 'Atlantic historical observations' --notes 'Historical review only. Segments must remain separate. Derived from https://www.adsb.lol/ under https://opendatacommons.org/licenses/odbl/1-0/ with OurAirports coordinates.'
+          fi
+          gh release upload atlantic atlantic-days.json.gz atlantic.json.gz --clobber
+          gh release download atlantic --dir verify
+          cmp atlantic.json.gz verify/atlantic.json.gz
+          cmp atlantic-days.json.gz verify/atlantic-days.json.gz
