@@ -1,5 +1,6 @@
 """Generate historical research candidates from adsb.lol daily archives."""
 import csv
+import freighters
 import os
 from overnight import split_at_midnight, join_boundary
 import datetime as dt
@@ -103,7 +104,7 @@ def legs(doc, grid):
             chain = []
 
 
-def scan(file,grid,midnight=None,tails=None,collect_tails=False):
+def scan(file,grid,midnight=None,tails=None,collect_tails=False,cargo=None):
     counts = Counter()
     groups = defaultdict(list)
     with tarfile.open(fileobj=file,mode='r|*',bufsize=1024**2) as archive:
@@ -124,23 +125,35 @@ def scan(file,grid,midnight=None,tails=None,collect_tails=False):
                 doc = json.loads(data)
                 if doc.get('t') in TYPES:
                     counts['matched'] += 1
+                    address = member.name.rsplit('_',1)[1][:6]
+                    matched = freighters.match(doc,address)
+                    if doc.get('t') in freighters.FLEET:
+                        counts['screened_traces'] += 1
+                        if isinstance(doc.get('r'),str) and doc['r'].strip():
+                            counts['labelled_traces'] += 1
+                    if matched:
+                        counts['freighter_traces'] += 1
                     if midnight is not None:
                         identity = (member.name.split('/')[-1],doc['t'])
                         if collect_tails:
                             tail = split_at_midnight(doc, midnight, True)
                             if tail:
-                                tails[identity] = tail
+                                tails[identity] = (tail, doc['r'] if matched else None)
                             continue
-                        tail = tails.pop(identity, None)
+                        tail, prior_match = tails.pop(identity, (None,False))
                         if tail:
                             joined = join_boundary(doc, midnight, tail)
                             if joined:
                                 for key,sample in legs(joined,grid):
                                     groups[key].append(sample)
+                                    if cargo is not None and matched and prior_match == doc['r']:
+                                        cargo.setdefault(key,[]).append(sample)
                                     counts['overnight'] += 1
                                     counts['observations'] += 1
                     for key,sample in legs(doc,grid):
                         groups[key].append(sample)
+                        if cargo is not None and matched:
+                            cargo.setdefault(key,[]).append(sample)
                         counts['observations'] += 1
             except (OSError,ValueError,TypeError,KeyError,IndexError,EOFError):
                 counts['malformed'] += 1
@@ -249,6 +262,7 @@ def summary(days,result,overnight,countries=None):
 def main():
     end = dt.datetime.now(dt.timezone.utc).date()-dt.timedelta(days=1)
     days = {}
+    screened = {}
     overnight = 0
     for i in range(7):
         name = str(end-dt.timedelta(days=i))
@@ -257,6 +271,8 @@ def main():
             with gzip.open(path,'rt') as f:
                 daily = json.load(f)
                 days[name] = daily['routes']
+                if 'freighter' in daily:
+                    screened[name] = daily['freighter']
                 overnight += daily['counts'].get('overnight',0)
     countries = {}
     with urllib.request.urlopen('https://raw.githubusercontent.com/davidmegginson/ourairports-data/main/airports.csv',timeout=90) as f:
@@ -275,12 +291,16 @@ def main():
             scan(prev,grid,midnight,tails,True)
         with tempfile.TemporaryFile() as tmp:
             tag = fetch(day,tmp)
-            days[name],counts = scan(tmp,grid,midnight,tails)
+            cargo = {}
+            days[name],counts = scan(tmp,grid,midnight,tails,cargo=cargo)
+            screened[name] = dict(version=freighters.VERSION, routes=cargo,
+                                  traces={k:counts[k] for k in ('screened_traces','labelled_traces','freighter_traces')})
         overnight += counts['overnight']
         print(tag,dict(counts),flush=True)
-        write(name+'.json.gz',dict(source=SOURCE,license=LICENSE,tag=tag,previous_tag=previous_tag,counts=counts,routes=days[name]))
+        write(name+'.json.gz',dict(source=SOURCE,license=LICENSE,tag=tag,previous_tag=previous_tag,counts=counts,routes=days[name],freighter=screened[name]))
     result = candidates(days)
     status = dict(source=SOURCE,license=LICENSE,review_only=True,days=sorted(days),
+                  freighter=freighters.report(screened,candidates),
                   observations=sum(len(g) for d in days.values() for g in d.values()),
                   candidates=len(result),by_type=Counter(k.split('-')[-1] for k in result))
     if os.getenv('GITHUB_STEP_SUMMARY'):
