@@ -344,10 +344,10 @@ jobs:
                match=re.search(r'(?<![A-Z])((?:OM|OO)[A-Z]{2})(?![A-Z])',ref,re.I)
                if not match:continue
                code=match[1].upper();url=urllib.parse.urljoin(contents,ref)
-               if not url.startswith(root.rsplit('/',1)[0]+'/') or code in output:continue
+               if code not in rows or code in output or not url.startswith(root.rsplit('/',3)[0]+'/') or not url.endswith('/html/eAIP/AD-2.'+code+'-en-GB.html'):continue
                time.sleep(0.5)
                try:
-                if check_ad(code,read_public(url)):output[code]=[when,int(time.time())+21600,url]
+                if check_ad(code,read_public(url)):output[code]=[when,int(time.time())+21600,url,'linked section only']
                except subprocess.SubprocessError:continue
               print(label,'AD example',list(output)[:16])
             except Exception as e:print('::warning::',label,str(e)[:180])
@@ -375,7 +375,7 @@ jobs:
            if now-checked>=21600 or not checked:
             ad={**safe(uk_ad),**safe(hk_ad),**safe(gulf_ad,rows)}
             checked=now
-           elif old.get("schema")!=5:ad.update(safe(gulf_ad,rows))
+           elif old.get("schema")!=6:ad.update(safe(gulf_ad,rows))
            now=int(time.time())
            for key,row in rows.items():
             def lookup(feed):
@@ -386,7 +386,7 @@ jobs:
             row.extend([bool(m and 0<=now-m[0]<5400),bool(t and t[1]<=now<t[2]),bool(n and n[0]<=now<n[1]),bool(a and a[0]<=now<a[1])])
            counts={label:sum(v[i] for v in rows.values()) for i,label in enumerate(['METAR','TAF','PIB section','AD section'],2)}
            print('Airport audit',len(rows),counts,'HKG',rows.get('VHHH'),'LHR',rows.get('EGLL'))
-           state['airports']=dict(schema=5,atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
+           state['airports']=dict(schema=6,atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
 
           state=json.loads(CACHE.read_bytes()) if CACHE.exists() else {}
           previous=state.get('FAA areas',{}).get('data',[])
