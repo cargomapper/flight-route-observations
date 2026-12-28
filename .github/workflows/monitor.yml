@@ -357,7 +357,8 @@ jobs:
            base='https://www.faa.gov/air_traffic/flight_info/aeronav/aero_data/NASR_Subscription/'
            date=datetime.fromtimestamp(now,timezone.utc).date()
            page=read_public(base).decode('utf8','replace')
-           dates=sorted(set(re.findall(r'NASR_Subscription/(\d{4}-\d\d-\d\d)/',page,re.I)))
+           dates=[datetime.strptime(v,'%B %d, %Y').date().isoformat() for v in re.findall(r'Subscription effective ([A-Za-z]+ \d{1,2}, \d{4})',clean(page),re.I)]
+           if not dates:raise ValueError('FAA index date missing')
            current=max(d for d in dates if d<=date.isoformat())
            start=stamp(current+'T00:00:00Z')
            end=start+28*86400
@@ -372,6 +373,7 @@ jobs:
             return csv.DictReader(io.TextIOWrapper(archive.open(item),encoding='utf-8-sig',errors='replace'))
            airports=records('APT_BASE.csv');runways=records('APT_RWY.csv')
            print('FAA columns',airports.fieldnames[:10],airports.fieldnames[-12:],runways.fieldnames[:13],flush=True)
+           print('FAA sample',next(records('APT_BASE.csv'))['EFF_DATE'])
            def valid(row):
             return row['EFF_DATE'] in [current,datetime.fromtimestamp(start,timezone.utc).strftime('%m/%d/%Y')]
            strips={r['ARPT_ID'] for r in runways if valid(r) and float(r['RWY_LEN'] or 0)>0}
@@ -418,6 +420,10 @@ jobs:
             ad={**safe(uk_ad),**safe(hk_ad),**safe(gulf_ad,rows)}
             checked=now
            elif old.get("schema")!=6:ad.update(safe(gulf_ad,rows))
+           faa=old.get('faa',{});faa_check=old.get('faaChecked',0)
+           if now-faa_check>=21600 or not faa or any(v[1]<=now for v in faa.values()):
+            faa=safe(faa_airports,rows,now)
+            faa_check=now
            faa=old.get('faa',{});faa_check=old.get('faaChecked',0)
            if now-faa_check>=21600 or not faa or any(v[1]<=now for v in faa.values()):
             faa=safe(faa_airports,rows,now)
