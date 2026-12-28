@@ -27,7 +27,9 @@ jobs:
       - name: Check public feeds independently
         shell: python
         run: |
+          import tempfile
           import json,re,subprocess,math,time
+
           from pathlib import Path
           from datetime import datetime
           URL='https://tfr.faa.gov/geoserver/TFR/ows?service=WFS&version=1.1.0&request=GetFeature&typeName=TFR:V_TFR_LOC&maxFeatures=300&outputFormat=application/json&srsname=EPSG:4326'
@@ -74,21 +76,31 @@ jobs:
            'UAE':(21600,'https://www.gcaa.gov.ae/en/ais/AIPHtmlFiles/AIP/Current/UAE_AIP.html'),
            'Oman':(21600,'https://aim.caa.gov.om/eAIP_Oman/'),
            'UK':(21600,'https://nats-uk.ead-it.com/cms-nats/opencms/en/Publications/AIP/'),
-           'Russia':(21600,'https://www.caica.ru/products/?lang=en'),
+           'Russia':(21600,'https://www.caica.ru/ANI_Official/dnldaip_free/?lang=en'),
            'US':(21600,'https://www.faa.gov/air_traffic/publications/atpubs/aip_html/')}
           def clean(s):return ' '.join(html.unescape(re.sub('<[^>]+>',' ',s)).split())
           def parse(k,b):
            if k=='Russia':
-            links=re.findall(rb'href=["\x27]([^"\x27]+\.pdf)["\x27]',b,re.I)
-            out=[]
-            for link in sorted(set(links)):
-             path=link.decode('ascii','ignore')
-             url=urllib.parse.urljoin(SOURCES[k][1],path)
-             if not url.startswith('https://www.caica.ru/') or not re.search('amdt|airac|aiprf',path,re.I):continue
-             if len(out)>=4:break
-             pdf=subprocess.check_output(['curl','-fsS','--max-time','30','--max-filesize','20000000',url],timeout=35)
-             if not pdf.startswith(b'%PDF-') or b'%%EOF' not in pdf[-1024:]:raise ValueError('invalid document')
-             out.append(path.split('/')[-1]+' · PDF fingerprint '+hashlib.sha256(pdf).hexdigest()[:16])
+            import zipfile
+            page=b.decode('latin1')
+            names=list(dict.fromkeys(re.findall(r'Amdt\d{2}_\d{2}_\d{2}[A-Z]{3}',page,re.I)))[:4]
+            if not names:raise ValueError('missing archive index')
+            out=['AIRAC listing · '+name for name in names]
+            for link in re.findall(r"""href\s*=\s*["']([^"']+\.zip)["']""",page,re.I):
+             if names[0].lower() not in link.lower():continue
+             url=urllib.parse.urljoin(SOURCES[k][1],link)
+             if not url.startswith('https://www.caica.ru/ANI_Official/'):continue
+             try:
+              with tempfile.TemporaryDirectory() as d:
+               archive=pathlib.Path(d)/'amdt.zip'
+               subprocess.run(['curl','-fsS','--max-time','110','--max-filesize','750000000','-o',str(archive),url],timeout=115,check=True)
+               with zipfile.ZipFile(archive) as z:
+                pdfs=[n for n in z.namelist() if n.lower().endswith('.pdf')]
+                if not pdfs or z.open(pdfs[0]).read(5)!=b'%PDF-':raise ValueError('no PDF')
+                out.append(names[0]+' · downloaded archive · '+str(len(pdfs))+' PDF entries')
+             except Exception:print('::warning::Russia archive unavailable. Index only.')
+             break
+            print('Russian AIP',out,flush=True)
             return out
            if k=='FAA areas':
             rows=polygons(b)
@@ -99,7 +111,11 @@ jobs:
            if k=='METAR':
             result={}
             with gzip.GzipFile(fileobj=io.BytesIO(b)) as z:
-             rows=csv.DictReader(io.StringIO(z.read(16000001).decode()))
+             raw=z.read(16000001)
+             if raw.lstrip().startswith(b'<'):
+              import xml.etree.ElementTree as ET
+              rows=({c.tag:c.text for c in node} for node in ET.fromstring(raw).iter('METAR'))
+             else:rows=csv.DictReader(io.StringIO(raw.decode()))
              for r in rows:
               a=r['station_id']
               if not re.fullmatch('[A-Z0-9]{4}',a) or not r['raw_text']:continue
@@ -119,10 +135,15 @@ jobs:
            if k=="UAE":return sorted(set(x+" · "+d for x,d in re.findall(r'AIRACs/(\d{4}-P\d+)/html/index-en-GB.html">([^<]+)',s)))
            if k=='Oman':return sorted(set(re.findall(r'final/([0-9-]{10})/html/',s)))
            if k=='UK':return sorted(set(re.findall(r'Publications/([0-9-]{10}-AIRAC)/html/',s)))
-           if k=='US':return re.findall(r'Effective: [0-9/]+ Change: Amendment \d+',clean(s))
+           if k=='US':return re.findall(r'Effective: [0-9/]+ Change: (?:Basic|Amendment \d+)',clean(s))
            raise ValueError(k)
           def get(k):
-           interval,url=SOURCES[k]
+           try:return download(k,SOURCES[k][1])
+           except Exception:
+            if k!='METAR':raise
+            print('::warning::Retrying METAR with NOAA XML')
+            return download(k,SOURCES[k][1].replace('.csv.gz','.xml.gz'))
+          def download(k,url):
            b=subprocess.run(['/usr/bin/curl','-q','-fsSL','--proto','=https','--max-redirs','3','--retry','2','--max-time','25','--max-filesize','5000000','-A','CargoMapper-Monitor/1.0',url],capture_output=True,check=True,timeout=90).stdout
            val=parse(k,b)
            if not val or (k.startswith('FAA') and len(val)<3):raise ValueError('incomplete response')
@@ -155,6 +176,7 @@ jobs:
           cycle(state)
           for key,row in state.items():
            if row.get('error'):print('::warning::Unavailable source '+key+' '+row['error'])
+          print('Current feeds',[(k,len(v.get('data',[])),v.get('error')) for k,v in state.items()])
           if not any(row.get('ok') and not row.get('error') for row in state.values()):raise RuntimeError('No valid feeds')
 
       - name: Publish latest checks
