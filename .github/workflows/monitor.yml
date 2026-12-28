@@ -1,0 +1,165 @@
+name: Weather and publication monitor
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/monitor.yml]
+  schedule:
+    - cron: '6,16,26,36,46,56 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: cm-monitor
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Restore last successful observations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view cm-monitor || gh release create cm-monitor --latest=false --title 'Partial public feed monitor' --notes 'For estimates only. Check individual timestamps. No operational briefing.'
+          if gh release view cm-monitor --json assets --jq '.assets[].name' | grep -qx monitor.json; then
+            gh release download cm-monitor -p monitor.json -O state.json
+          fi
+      - name: Check public feeds independently
+        shell: python
+        run: |
+          import json,re,subprocess,math,time
+          from pathlib import Path
+          from datetime import datetime
+          URL='https://tfr.faa.gov/geoserver/TFR/ows?service=WFS&version=1.1.0&request=GetFeature&typeName=TFR:V_TFR_LOC&maxFeatures=300&outputFormat=application/json&srsname=EPSG:4326'
+          def polygons(b):
+           j=json.loads(b);out=[]
+           if int(j['numberMatched'])!=len(j['features']) or not j['crs']['properties']['name'].endswith('4326') or abs(time.time()-datetime.fromisoformat(j['timeStamp'].replace('Z','+00:00')).timestamp())>1800:raise ValueError('incomplete or old geometry')
+           for f in j['features']:
+            p=f['properties'];n=p['NOTAM_KEY'].split('-')[0];g=f['geometry']
+            if not re.fullmatch(r'\d/\d{4}',n) or g['type'] not in ('Polygon','MultiPolygon'):raise ValueError('shape')
+            for rings in ([g['coordinates']] if g['type']=='Polygon' else g['coordinates']):
+             if not rings or any(len(r)<4 or len(r)>25000 or r[0]!=r[-1] or any(not(-180<=x<=180 and -90<=y<=90) for x,y in r) for r in rings):raise ValueError('ring')
+             out.append(dict(id=n,title=p['TITLE'],rev=p['LAST_MODIFICATION_DATETIME'],rings=rings))
+           return out
+          def details(rows):
+           cache=Path('texts.json')
+           try:old=json.loads(cache.read_bytes())
+           except (OSError,ValueError):old={}
+           result={}
+           for row in sorted(rows,key=lambda a:a['rev'],reverse=True):
+            n=row['id'];key=n+'@'+str(row['rev'])
+            if key in result:continue
+            if old.get(key):result[key]=old[key];continue
+            try:
+             time.sleep(1)
+             b=subprocess.run(['/usr/bin/curl','-q','-fsS','--max-time','12','--max-filesize','250000','https://tfr.faa.gov/tfrapi/getNotamText?notamId='+n],capture_output=True,check=True,timeout=16).stdout
+             docs=json.loads(b)
+             if len(docs)==1 and docs[0]['notam_id']==n and docs[0]['text'].startswith('FDC '+n+' '):result[key]=docs[0]['text']
+            except Exception:pass
+            if key not in result:result[key]=''
+           tmp=cache.with_suffix('.tmp');tmp.write_text(json.dumps(result));tmp.replace(cache)
+           return result
+          """Private, read-only flight information watcher. No route or customer data transmitted."""
+          import concurrent.futures,csv,gzip,hashlib,html,io,json,os,pathlib,re,subprocess,time,threading,urllib.parse
+          from datetime import datetime,timezone
+          ROOT=pathlib.Path.cwd()
+          CACHE=ROOT/'state.json'
+
+          SOURCES={
+           'FAA areas':(900,URL),
+           'METAR':(600,'https://aviationweather.gov/data/cache/metars.cache.csv.gz'),
+           'FAA TFR':(900,'https://tfr.faa.gov/tfrapi/getTfrList'),
+           'FAA international':(3600,'https://www.faa.gov/air_traffic/publications/us_restrictions'),
+           'Hong Kong':(21600,'https://www.ais.gov.hk/ais.json'),
+           'UAE':(21600,'https://www.gcaa.gov.ae/en/ais/AIPHtmlFiles/AIP/Current/UAE_AIP.html'),
+           'Oman':(21600,'https://aim.caa.gov.om/eAIP_Oman/'),
+           'UK':(21600,'https://nats-uk.ead-it.com/cms-nats/opencms/en/Publications/AIP/'),
+           'Russia':(21600,'https://www.caica.ru/products/?lang=en'),
+           'US':(21600,'https://www.faa.gov/air_traffic/publications/atpubs/aip_html/')}
+          def clean(s):return ' '.join(html.unescape(re.sub('<[^>]+>',' ',s)).split())
+          def parse(k,b):
+           if k=='Russia':
+            links=re.findall(rb'href=["\x27]([^"\x27]+\.pdf)["\x27]',b,re.I)
+            out=[]
+            for link in sorted(set(links)):
+             path=link.decode('ascii','ignore')
+             url=urllib.parse.urljoin(SOURCES[k][1],path)
+             if not url.startswith('https://www.caica.ru/') or not re.search('amdt|airac|aiprf',path,re.I):continue
+             if len(out)>=4:break
+             pdf=subprocess.check_output(['curl','-fsS','--max-time','30','--max-filesize','20000000',url],timeout=35)
+             if not pdf.startswith(b'%PDF-') or b'%%EOF' not in pdf[-1024:]:raise ValueError('invalid document')
+             out.append(path.split('/')[-1]+' · PDF fingerprint '+hashlib.sha256(pdf).hexdigest()[:16])
+            return out
+           if k=='FAA areas':
+            rows=polygons(b)
+            if not rows:raise ValueError('no polygons')
+            texts=details(rows)
+            for r in rows:r['text']=texts.get(r['id']+'@'+str(r['rev']),'')
+            return rows
+           if k=='METAR':
+            result={}
+            with gzip.GzipFile(fileobj=io.BytesIO(b)) as z:
+             rows=csv.DictReader(io.StringIO(z.read(16000001).decode()))
+             for r in rows:
+              a=r['station_id']
+              if not re.fullmatch('[A-Z0-9]{4}',a) or not r['raw_text']:continue
+              stamp=int(datetime.fromisoformat(r['observation_time'].replace('Z','+00:00')).timestamp())
+              if stamp>time.time()-5400 and stamp>result.get(a,[0])[0] and stamp<=time.time()+300:result[a]=[stamp,r['raw_text'][:500]]
+            if len(result)<1000 or max(v[0] for v in result.values())<time.time()-5400:raise ValueError('incomplete or stale observations')
+            return result
+           if k=='FAA TFR':
+            data=json.loads(b)
+            return sorted(set('FAA '+r['notam_id']+' · '+r['facility']+' · '+r['type']+' · '+r['description']+' · '+r['mod_date'] for r in data if re.fullmatch(r'\d/\d{4}',r['notam_id'])))
+           s=b.decode('utf-8-sig')
+           if k=='FAA international':
+            return sorted(set(clean(t)+' · '+urllib.parse.unquote(u.split('/')[-1]) for u,t in re.findall('<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>',s,re.S|re.I) if 'kicz' in u.lower() or ('notam' in clean(t).lower() and '.pdf' in u.lower())))
+           if k=='Hong Kong':
+            d=json.loads(s)
+            return ['AMDT '+a['no']+' · effective '+a['effDate'] for a in d['amdt'] if a['effDate']]+['SUP '+a['docRef']+' · '+a['sTitle']+' · '+a['lastUpdate'] for a in d['supDetail']]
+           if k=="UAE":return sorted(set(x+" · "+d for x,d in re.findall(r'AIRACs/(\d{4}-P\d+)/html/index-en-GB.html">([^<]+)',s)))
+           if k=='Oman':return sorted(set(re.findall(r'final/([0-9-]{10})/html/',s)))
+           if k=='UK':return sorted(set(re.findall(r'Publications/([0-9-]{10}-AIRAC)/html/',s)))
+           if k=='US':return re.findall(r'Effective: [0-9/]+ Change: Amendment \d+',clean(s))
+           raise ValueError(k)
+          def get(k):
+           interval,url=SOURCES[k]
+           b=subprocess.run(['/usr/bin/curl','-q','-fsSL','--proto','=https','--max-redirs','3','--retry','2','--max-time','25','--max-filesize','5000000','-A','CargoMapper-Monitor/1.0',url],capture_output=True,check=True,timeout=90).stdout
+           val=parse(k,b)
+           if not val or (k.startswith('FAA') and len(val)<3):raise ValueError('incomplete response')
+           return val
+          def merge(k,old,fetch=get):
+           now=int(time.time())
+           row={**old,'attempt':now,'interval':SOURCES[k][0],'url':SOURCES[k][1]}
+           try:
+            data=fetch(k)
+            if k not in ('METAR','FAA areas') and old.get('data') and old['data']!=data:
+             plus=sorted(set(data)-set(old['data']));minus=sorted(set(old['data'])-set(data))
+             if plus or minus:row['changes']=([dict(at=now,added=plus,removed=minus)]+old.get('changes',[]))[:5]
+            row.update(data=data,ok=now,error='')
+           except Exception as e:
+            row['error']=type(e).__name__
+           return row
+          def cycle(state):
+           due=[k for k,(interval,_) in SOURCES.items() if state.get(k,{}).get('error') or time.time()-state.get(k,{}).get('ok',0)>=interval-60]
+           if not due:return
+           with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            pending={pool.submit(merge,k,state.get(k,{})):k for k in due}
+            for f in concurrent.futures.as_completed(pending):
+             k=pending[f];state[k]=f.result()
+             tmp=CACHE.with_suffix('.tmp');tmp.write_text(json.dumps(state,ensure_ascii=False,separators=(',',':')));tmp.replace(CACHE)
+             print(k,len(state[k].get('data',[])),state[k]['error'],flush=True)
+
+          state=json.loads(CACHE.read_bytes()) if CACHE.exists() else {}
+          previous=state.get('FAA areas',{}).get('data',[])
+          Path('texts.json').write_text(json.dumps({r['id']+'@'+str(r['rev']):r['text'] for r in previous}))
+          cycle(state)
+          for key,row in state.items():
+           if row.get('error'):print('::warning::Unavailable source '+key+' '+row['error'])
+          if not any(row.get('ok') and not row.get('error') for row in state.values()):raise RuntimeError('No valid feeds')
+
+      - name: Publish latest checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp state.json monitor.json
+          gh release upload cm-monitor monitor.json --clobber
