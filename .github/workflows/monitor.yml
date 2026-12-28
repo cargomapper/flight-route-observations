@@ -178,7 +178,8 @@ jobs:
           import base64,zipfile,xml.etree.ElementTree as ET
           from datetime import timedelta
           def read_public(url,limit=25000000):
-           return subprocess.check_output(['curl','-q','--proto','=https','--max-redirs','3','-fsSL','--max-time','40','--retry','1','--max-filesize',str(limit),'-A','CargoMapper-Monitor/1.1',url],timeout=90)
+           fast='tgftp.nws.noaa.gov' in url or 'pibs.nats' in url or 'gcaa.gov' in url or 'aim.caa' in url
+           return subprocess.check_output(['curl','-q','--proto','=https','--max-redirs','3','-fsSL','--max-time','9' if fast else '40','--retry','0' if fast else '1','--max-filesize',str(limit),'-A','CargoMapper-Monitor/1.1',url],timeout=90)
           def stamp(s):return int(datetime.fromisoformat(s.replace('Z','+00:00')).timestamp())
           def forecasts(b):
            with gzip.GzipFile(fileobj=io.BytesIO(b)) as z:raw=z.read(24000000)
@@ -308,6 +309,9 @@ jobs:
              else:
               matches=re.findall(r"""href=["']([^"']*final/(\d{4}-\d\d-\d\d)[^"']*/html/index-en-GB.html)["']""",s,re.I)
               editions=[(utcdate(d,'%Y-%m-%d'),p) for p,d in matches]
+              if not editions:
+               editions=[(utcdate(d,'%Y-%m-%d'),'final/'+d+'/html/index-en-GB.html') for d in re.findall(r'final/(\d{4}-\d\d-\d\d)/html/',s)]
+              print('Oman published links',re.findall(r'[^"<> ]*final/[^"<> ]+',s)[:3])
              when,path=max((ts,p) for ts,p in editions if ts<=time.time())
              root=urllib.parse.urljoin(index,path)
              if not root.startswith(index.split('/')[0]+'//'+index.split('/')[2]+'/'):continue
@@ -321,6 +325,14 @@ jobs:
               contents=urllib.parse.urljoin(root,rel)
               if not contents.startswith(root.rsplit('/',1)[0]+'/'):continue
               doc=read_public(contents).decode('utf8','replace')
+              frames=re.findall(r'''src=["']([^"']*toc[^"']*\.html)''',doc,re.I)
+              print(label,'Contents',frames[:5])
+              for frame in frames:
+               child=urllib.parse.urljoin(contents,frame)
+               if not child.startswith(root.rsplit('/',1)[0]+'/'):continue
+               body=read_public(child).decode('utf8','replace')
+               if 'AD-2' in body or 'AD_2' in body:
+                doc=body;contents=child;break
               refs=re.findall(r"""href=["']([^"'#]+\.html)""",doc,re.I)
               print(label,'AD links',[x for x in refs if 'AD-2' in x][:2])
               for ref in dict.fromkeys(refs):
@@ -334,8 +346,8 @@ jobs:
            return output
 
           def audit():
-           for feed in ('METAR','TAF'):
-            if state.get(feed,{}).get('error') or not state.get(feed,{}).get('secondary'):supplement(feed)
+           with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            list(pool.map(supplement,[feed for feed in ('METAR','TAF') if state.get(feed,{}).get('error') or not state.get(feed,{}).get('secondary')]))
            now=int(time.time())
            fingerprint='iqzN3k0+eqLPldgAq0RkYuK3xf5xFFBFpAwgPbYUzPQ='
            old=state.get('airports',{})
@@ -352,9 +364,10 @@ jobs:
            for lat in range(50,55):
             bulletins.update(safe(pib,f'https://pibs.nats.co.uk/operational/pibs/pib{lat}n.shtml'))
            ad=old.get('ad',{});checked=old.get('adChecked',0)
-           if old.get("schema")!=2 or now-checked>=21600 or any(v[1]<=now for v in ad.values()):
+           if now-checked>=21600 or not checked:
             ad={**safe(uk_ad),**safe(hk_ad),**safe(gulf_ad)}
             checked=now
+           elif old.get("schema")!=3:ad.update(safe(gulf_ad))
            now=int(time.time())
            for key,row in rows.items():
             def lookup(feed):
@@ -365,7 +378,7 @@ jobs:
             row.extend([bool(m and 0<=now-m[0]<5400),bool(t and t[1]<=now<t[2]),bool(n and n[0]<=now<n[1]),bool(a and a[0]<=now<a[1])])
            counts={label:sum(v[i] for v in rows.values()) for i,label in enumerate(['METAR','TAF','PIB section','AD section'],2)}
            print('Airport audit',len(rows),counts,'HKG',rows.get('VHHH'),'LHR',rows.get('EGLL'))
-           state['airports']=dict(schema=2,atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
+           state['airports']=dict(schema=3,atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
 
           state=json.loads(CACHE.read_bytes()) if CACHE.exists() else {}
           previous=state.get('FAA areas',{}).get('data',[])
