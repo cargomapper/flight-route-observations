@@ -208,8 +208,8 @@ jobs:
            if not codes or 'AERODROME' not in s:raise ValueError('missing scope')
            return {c:[a,b,url] for c in codes if re.search(r'\b'+c+r'\s*[-–]',s)}
           def check_ad(key,html):
-           s=clean(html.decode('utf8','replace')).upper()
-           return bool(re.search(r'\b'+key+r'\s+AD\s*2\.1\b',s) and re.search(r'AD\s*2\.12\b',s))
+           s=clean(html.decode('utf8','replace')).upper().replace('–','-');s=re.sub(r'\s+',' ',s).replace('AD-2','AD 2')
+           return bool(re.search(r'\b'+key+r'\s*AD\s*2\s*\.\s*1\b',s) and re.search(r'AD\s*2\s*\.\s*12\b',s))
           def uk_ad():
            url=SOURCES['UK'][1]
            s=read_public(url).decode('utf8','replace')
@@ -325,22 +325,23 @@ jobs:
               contents=urllib.parse.urljoin(root,rel)
               if not contents.startswith(root.rsplit('/',1)[0]+'/'):continue
               doc=read_public(contents).decode('utf8','replace')
-              frames=re.findall(r'''src=["']([^"']*toc[^"']*\.html)''',doc,re.I)
+              frames=re.findall(r'''src=["']([^"']*(?:toc|menu)[^"']*\.html)''',doc,re.I)
               print(label,'Contents',frames[:5])
               for frame in frames:
                child=urllib.parse.urljoin(contents,frame)
                if not child.startswith(root.rsplit('/',1)[0]+'/'):continue
                body=read_public(child).decode('utf8','replace')
-               if 'AD-2' in body or 'AD_2' in body:
+               print('menu example',label,re.findall(r'''[^"'<> ]{0,30}(?:OMAA|OOMS)[^"'<> ]{0,35}''',body,re.I)[:5])
+               if 'AD-2' in body or 'AD_2' in body or 'AD 2' in body:
                 doc=body;contents=child;break
-              refs=re.findall(r"""href=["']([^"'#]+\.html)""",doc,re.I)
-              if not any('AD-2' in v for v in refs):
+              refs=re.findall(r'''["']([^"'# <>]+\.html)''',doc,re.I)
+              if not any(re.search('OMAA|OOMS',v,re.I) for v in refs):
                print(label,'navigation example',re.findall(r'''(?:src|href)\s*=\s*["']([^"']+)''',doc,re.I)[:8])
                refs=['eAIP/AD-2.'+k+'-en-GB.html' for k,r in rows.items() if r[1]==country and re.fullmatch('[A-Z]{4}',k)]
                contents=root
               print(label,'AD links',[x for x in refs if 'AD-2' in x][:2])
               for ref in dict.fromkeys(refs):
-               match=re.search(r'AD[-_. ]?2[-_. ]?((?:OM|OO)[A-Z]{2})\b',ref,re.I)
+               match=re.search(r'(?<![A-Z])((?:OM|OO)[A-Z]{2})(?![A-Z])',ref,re.I)
                if not match:continue
                code=match[1].upper();url=urllib.parse.urljoin(contents,ref)
                if not url.startswith(root.rsplit('/',1)[0]+'/') or code in output:continue
@@ -374,7 +375,7 @@ jobs:
            if now-checked>=21600 or not checked:
             ad={**safe(uk_ad),**safe(hk_ad),**safe(gulf_ad,rows)}
             checked=now
-           elif old.get("schema")!=4:ad.update(safe(gulf_ad,rows))
+           elif old.get("schema")!=5:ad.update(safe(gulf_ad,rows))
            now=int(time.time())
            for key,row in rows.items():
             def lookup(feed):
@@ -385,7 +386,7 @@ jobs:
             row.extend([bool(m and 0<=now-m[0]<5400),bool(t and t[1]<=now<t[2]),bool(n and n[0]<=now<n[1]),bool(a and a[0]<=now<a[1])])
            counts={label:sum(v[i] for v in rows.values()) for i,label in enumerate(['METAR','TAF','PIB section','AD section'],2)}
            print('Airport audit',len(rows),counts,'HKG',rows.get('VHHH'),'LHR',rows.get('EGLL'))
-           state['airports']=dict(schema=4,atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
+           state['airports']=dict(schema=5,atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
 
           state=json.loads(CACHE.read_bytes()) if CACHE.exists() else {}
           previous=state.get('FAA areas',{}).get('data',[])
