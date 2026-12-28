@@ -7,9 +7,20 @@ status = json.loads(Path('published/status.json').read_text())
 if status != {k:v for k,v in report.items() if k != 'routes'}:
     raise ValueError('Published metadata mismatch')
 days = {}
+screened = {}
+import freighters
 for day in sorted(status["days"], reverse=True):
     with gzip.open(day+'.json.gz','rt') as stream:
-        days[day] = json.load(stream)['routes']
+        daily = json.load(stream)
+        days[day] = daily['routes']
+        if 'freighter' in daily:
+            screened[day] = daily['freighter']
+            for key, samples in screened[day]['routes'].items():
+                eligible = list(days[day].get(key, []))
+                for sample in samples:
+                    eligible.remove(sample)
+if 'freighter' in status and status['freighter'] != freighters.report(screened,candidates):
+    raise ValueError('Freighter evidence mismatch')
 if candidates(days) != report['routes']:
     raise ValueError('Evidence mismatch')
 print('Published results verified')
