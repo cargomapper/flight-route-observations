@@ -28,6 +28,7 @@ jobs:
         shell: python
         run: |
           import tempfile
+
           import json,re,subprocess,math,time
 
           from pathlib import Path
@@ -68,6 +69,7 @@ jobs:
           CACHE=ROOT/'state.json'
 
           SOURCES={
+           'TAF':(600,'https://aviationweather.gov/data/cache/tafs.cache.xml.gz'),
            'FAA areas':(900,URL),
            'METAR':(600,'https://aviationweather.gov/data/cache/metars.cache.csv.gz'),
            'FAA TFR':(900,'https://tfr.faa.gov/tfrapi/getTfrList'),
@@ -80,6 +82,7 @@ jobs:
            'US':(21600,'https://www.faa.gov/air_traffic/publications/atpubs/aip_html/')}
           def clean(s):return ' '.join(html.unescape(re.sub('<[^>]+>',' ',s)).split())
           def parse(k,b):
+           if k=='TAF':return forecasts(b)
            if k=='Russia':
             import zipfile
             page=b.decode('latin1')
@@ -120,6 +123,7 @@ jobs:
               a=r['station_id']
               if not re.fullmatch('[A-Z0-9]{4}',a) or not r['raw_text']:continue
               stamp=int(datetime.fromisoformat(r['observation_time'].replace('Z','+00:00')).timestamp())
+              if re.search(r'\bNIL\b',r['raw_text']) or not re.match(r'^(?:(?:METAR|SPECI) )?'+a+r' \d{6}Z',r['raw_text']):continue
               if stamp>time.time()-5400 and stamp>result.get(a,[0])[0] and stamp<=time.time()+300:result[a]=[stamp,r['raw_text'][:500]]
             if len(result)<1000 or max(v[0] for v in result.values())<time.time()-5400:raise ValueError('incomplete or stale observations')
             return result
@@ -140,6 +144,7 @@ jobs:
           def get(k):
            try:return download(k,SOURCES[k][1])
            except Exception:
+            if k=='TAF':return download(k,SOURCES[k][1].replace('.xml.gz','.csv.gz'))
             if k!='METAR':raise
             print('::warning::Retrying METAR with NOAA XML')
             return download(k,SOURCES[k][1].replace('.csv.gz','.xml.gz'))
@@ -153,7 +158,7 @@ jobs:
            row={**old,'attempt':now,'interval':SOURCES[k][0],'url':SOURCES[k][1]}
            try:
             data=fetch(k)
-            if k not in ('METAR','FAA areas') and old.get('data') and old['data']!=data:
+            if k not in ('METAR','TAF','FAA areas') and old.get('data') and old['data']!=data:
              plus=sorted(set(data)-set(old['data']));minus=sorted(set(old['data'])-set(data))
              if plus or minus:row['changes']=([dict(at=now,added=plus,removed=minus)]+old.get('changes',[]))[:5]
             row.update(data=data,ok=now,error='')
@@ -170,10 +175,106 @@ jobs:
              tmp=CACHE.with_suffix('.tmp');tmp.write_text(json.dumps(state,ensure_ascii=False,separators=(',',':')));tmp.replace(CACHE)
              print(k,len(state[k].get('data',[])),state[k]['error'],flush=True)
 
+          import base64,zipfile,xml.etree.ElementTree as ET
+          from datetime import timedelta
+          def read_public(url,limit=25000000):
+           return subprocess.check_output(['curl','-q','--proto','=https','--max-redirs','3','-fsSL','--max-time','40','--retry','1','--max-filesize',str(limit),'-A','CargoMapper-Monitor/1.1',url],timeout=90)
+          def stamp(s):return int(datetime.fromisoformat(s.replace('Z','+00:00')).timestamp())
+          def forecasts(b):
+           with gzip.GzipFile(fileobj=io.BytesIO(b)) as z:raw=z.read(24000000)
+           if raw.lstrip().startswith(b'<'):
+            rows=({c.tag:c.text for c in node} for node in ET.fromstring(raw).iter('TAF'))
+           else:rows=csv.DictReader(io.StringIO(raw.decode()))
+           out={}
+           for r in rows:
+            try:
+             key=r['station_id'];txt=' '.join(r['raw_text'].split())
+             if not re.fullmatch('[A-Z0-9]{4}',key) or not re.match(r'^(?:TAF )?(?:(?:AMD|COR) )?'+key+r' \d{6}Z\b',txt):continue
+             issued,start,end=map(stamp,[r['issue_time'],r['valid_time_from'],r['valid_time_to']])
+             if issued>time.time()+300 or issued<time.time()-36*3600 or not start<end<=start+36*3600:continue
+             if re.search(r'\b(?:NIL|CNL)\b',txt):end=0
+             if issued>out.get(key,[0])[0]:out[key]=[issued,start,end,txt]
+            except (KeyError,AttributeError,TypeError,ValueError):continue
+           if sum(a<=time.time()<b for _,a,b,_ in out.values())<500:raise ValueError('incomplete TAF')
+           return out
+          def utcdate(s,fmt):return int(datetime.strptime(s,fmt).replace(tzinfo=timezone.utc).timestamp())
+          def pib(url):
+           s=clean(read_public(url).decode('utf8','replace'))
+           dates=re.findall(r'\d{2} [A-Z]{3} \d{4} \d{2}:\d{2}',s.partition('VALIDITY')[2])[:2]
+           a,b=[utcdate(t,'%d %b %Y %H:%M') for t in dates]
+           if not a<=time.time()<b or b-a>86400:raise ValueError('outside bulletin window '+str(dates))
+           codes=re.findall(r'\b[A-Z]{4}\b',s.partition('Aerodromes:')[2].partition('Legend:')[0][:1300])
+           if not codes or 'AERODROME' not in s:raise ValueError('missing scope')
+           return {c:[a,b,url] for c in codes if re.search(r'\b'+c+r'\s*[-–]',s)}
+          def check_ad(key,html):
+           s=clean(html.decode('utf8','replace')).upper()
+           return bool(re.search(r'\b'+key+r'\s+AD\s*2\.1\b',s) and re.search(r'AD\s*2\.12\b',s))
+          def uk_ad():
+           url=SOURCES['UK'][1]
+           s=read_public(url).decode('utf8','replace')
+           dates=sorted(set(re.findall(r'Publications/(\d{4}-\d\d-\d\d)-AIRAC/html/',s)))
+           today=datetime.now(timezone.utc).date().isoformat()
+           d=max(t for t in dates if t<=today)
+           end=min(t for t in dates if t>today)
+           links=re.findall(r"""href=["']([^"']*HTML_AIP/[^"']+\.zip)["']""",s,re.I)
+           if not links or dates[0]!=d:raise ValueError('check UK edition')
+           link=urllib.parse.urljoin(url,links[0])
+           if not link.startswith('https://nats-uk.ead-it.com/'):raise ValueError('unexpected host')
+           docs={}
+           with zipfile.ZipFile(io.BytesIO(read_public(link,160000000))) as z:
+            for f in z.infolist():
+             if f.file_size>6000000 or not f.filename.lower().endswith(('.htm','.html')):continue
+             m=re.search(r'AD[-_. ]?2[-_. ]?(EG[A-Z]{2})\b',f.filename,re.I)
+             if m and check_ad(m[1].upper(),z.read(f)):docs[m[1].upper()]=[stamp(d+'T00:00:00Z'),stamp(end+'T00:00:00Z'),url]
+            print('UK archive',len(docs),[n for n in z.namelist() if 'EGLL' in n][:2])
+           return docs
+          def hk_ad():
+           url='https://www.ais.gov.hk/eaip_20261126/2026-12-24-000000/html/eAIP/VH-AD-2-VHHH-en-US.html'
+           dates=sorted(set(r.split('effective ')[1] for r in state['Hong Kong']['data'] if 'effective ' in r))
+           today=datetime.now(timezone.utc).date().isoformat()
+           d=max(t for t in dates if t<=today);end=min(t for t in dates if t>today)
+           if d not in url or state['Hong Kong'].get('error') or not check_ad('VHHH',read_public(url)):raise ValueError('verify HK edition')
+           return {'VHHH':[stamp(d+'T00:00:00Z'),stamp(end+'T00:00:00Z'),url]}
+          def audit():
+           now=int(time.time())
+           fingerprint='iqzN3k0+eqLPldgAq0RkYuK3xf5xFFBFpAwgPbYUzPQ='
+           old=state.get('airports',{})
+           if old.get('atlas')!=fingerprint or not old.get('rows'):
+            raw=read_public('https://cargomapper-atlas.pages.dev/atlas-v1.json')
+            if base64.b64encode(hashlib.sha256(raw).digest()).decode()!=fingerprint:raise ValueError('Atlas changed')
+            rows={r[1]:[k,r[3]] for k,r in json.loads(raw)['P'].items() if len(r)>6 and r[6]!=None}
+           else:rows={k:v[:2] for k,v in old['rows'].items()}
+           if len(rows)!=4573:raise ValueError('Airport inventory mismatch')
+           def safe(f,*args):
+            try:return f(*args)
+            except Exception as e:print('::warning::',f.__name__,str(e)[:230]);return {}
+           bulletins={}
+           for lat in range(50,55):
+            bulletins.update(safe(pib,f'https://pibs.nats.co.uk/operational/pibs/pib{lat}n.shtml'))
+           ad=old.get('ad',{});checked=old.get('adChecked',0)
+           if now-checked>=21600 or any(v[1]<=now for v in ad.values()):
+            ad={**safe(uk_ad),**safe(hk_ad)}
+            checked=now
+           for key,row in rows.items():
+            def lookup(feed):
+             v=state.get(feed,{})
+             if v.get('error') or not 0<=now-v.get('ok',0)<=780:return None
+             return v.get('data',{}).get(key)
+            m=lookup('METAR');t=lookup('TAF');n=bulletins.get(key);a=ad.get(key)
+            row.extend([bool(m and 0<=now-m[0]<5400),bool(t and t[1]<=now<t[2]),bool(n and n[0]<=now<n[1]),bool(a and a[0]<=now<a[1])])
+           counts={label:sum(v[i] for v in rows.values()) for i,label in enumerate(['METAR','TAF','PIB section','AD section'],2)}
+           print('Airport audit',len(rows),counts,'HKG',rows.get('VHHH'),'LHR',rows.get('EGLL'))
+           state['airports']=dict(atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
+
           state=json.loads(CACHE.read_bytes()) if CACHE.exists() else {}
           previous=state.get('FAA areas',{}).get('data',[])
           Path('texts.json').write_text(json.dumps({r['id']+'@'+str(r['rev']):r['text'] for r in previous}))
           cycle(state)
+          try:audit()
+          except Exception as e:
+           print('::warning::Airport audit failed',str(e)[:250])
+           state.pop('airports',None)
+          CACHE.write_text(json.dumps(state,separators=(',',':')))
           for key,row in state.items():
            if row.get('error'):print('::warning::Unavailable source '+key+' '+row['error'])
           print('Current feeds',[(k,len(v.get('data',[])),v.get('error')) for k,v in state.items()])
