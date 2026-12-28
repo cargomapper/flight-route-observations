@@ -298,7 +298,7 @@ jobs:
            if not primary:v=dict(ok=now,attempt=now,url=url,interval=600,error='')
            v.update(data=data,backup=changed,secondary=url)
            state[feed]=v
-          def gulf_ad():
+          def gulf_ad(rows):
            output={}
            for country,label in [('AE','UAE'),('OM','Oman')]:
             try:
@@ -334,6 +334,10 @@ jobs:
                if 'AD-2' in body or 'AD_2' in body:
                 doc=body;contents=child;break
               refs=re.findall(r"""href=["']([^"'#]+\.html)""",doc,re.I)
+              if not any('AD-2' in v for v in refs):
+               print(label,'navigation example',re.findall(r'''(?:src|href)\s*=\s*["']([^"']+)''',doc,re.I)[:8])
+               refs=['eAIP/AD-2.'+k+'-en-GB.html' for k,r in rows.items() if r[1]==country and re.fullmatch('[A-Z]{4}',k)]
+               contents=root
               print(label,'AD links',[x for x in refs if 'AD-2' in x][:2])
               for ref in dict.fromkeys(refs):
                match=re.search(r'AD[-_. ]?2[-_. ]?((?:OM|OO)[A-Z]{2})\b',ref,re.I)
@@ -341,7 +345,10 @@ jobs:
                code=match[1].upper();url=urllib.parse.urljoin(contents,ref)
                if not url.startswith(root.rsplit('/',1)[0]+'/') or code in output:continue
                time.sleep(0.5)
-               if check_ad(code,read_public(url)):output[code]=[when,int(time.time())+21600,url]
+               try:
+                if check_ad(code,read_public(url)):output[code]=[when,int(time.time())+21600,url]
+               except subprocess.SubprocessError:continue
+              print(label,'AD example',list(output)[:16])
             except Exception as e:print('::warning::',label,str(e)[:180])
            return output
 
@@ -365,9 +372,9 @@ jobs:
             bulletins.update(safe(pib,f'https://pibs.nats.co.uk/operational/pibs/pib{lat}n.shtml'))
            ad=old.get('ad',{});checked=old.get('adChecked',0)
            if now-checked>=21600 or not checked:
-            ad={**safe(uk_ad),**safe(hk_ad),**safe(gulf_ad)}
+            ad={**safe(uk_ad),**safe(hk_ad),**safe(gulf_ad,rows)}
             checked=now
-           elif old.get("schema")!=3:ad.update(safe(gulf_ad))
+           elif old.get("schema")!=4:ad.update(safe(gulf_ad,rows))
            now=int(time.time())
            for key,row in rows.items():
             def lookup(feed):
@@ -378,7 +385,7 @@ jobs:
             row.extend([bool(m and 0<=now-m[0]<5400),bool(t and t[1]<=now<t[2]),bool(n and n[0]<=now<n[1]),bool(a and a[0]<=now<a[1])])
            counts={label:sum(v[i] for v in rows.values()) for i,label in enumerate(['METAR','TAF','PIB section','AD section'],2)}
            print('Airport audit',len(rows),counts,'HKG',rows.get('VHHH'),'LHR',rows.get('EGLL'))
-           state['airports']=dict(schema=3,atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
+           state['airports']=dict(schema=4,atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
 
           state=json.loads(CACHE.read_bytes()) if CACHE.exists() else {}
           previous=state.get('FAA areas',{}).get('data',[])
