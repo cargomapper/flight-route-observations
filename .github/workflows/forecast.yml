@@ -1,0 +1,35 @@
+name: Global wind forecast
+on:
+  push:
+    branches: [main]
+    paths: [forecast.py, .github/workflows/forecast.yml]
+  schedule:
+    - cron: '14 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: global-winds
+jobs:
+  winds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check published cycle
+        id: cycle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view global-winds || gh release create global-winds --latest=false --title 'Global winds for estimates' --notes 'NOAA GFS. Check issue time and validity before use.'
+          last=$(gh release download global-winds -p winds.json -O - | jq -r '.issue' || true)
+          if [[ "$last" =~ ^[0-9]+$ ]] && (( last == ($(date +%s)/21600-1)*21600000 )); then echo 'ready=yes' >> "$GITHUB_OUTPUT"; fi
+      - if: steps.cycle.outputs.ready != 'yes'
+        run: |
+          python3 -m pip install numpy eccodes
+          python3 forecast.py
+      - if: steps.cycle.outputs.ready != 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload global-winds winds.json --clobber
