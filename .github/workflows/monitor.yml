@@ -161,7 +161,7 @@ jobs:
             if k not in ('METAR','TAF','FAA areas') and old.get('data') and old['data']!=data:
              plus=sorted(set(data)-set(old['data']));minus=sorted(set(old['data'])-set(data))
              if plus or minus:row['changes']=([dict(at=now,added=plus,removed=minus)]+old.get('changes',[]))[:5]
-            row.update(data=data,ok=now,error='')
+            row.pop('secondary',None);row.pop('backup',None);row.update(data=data,ok=now,error='')
            except Exception as e:
             row['error']=type(e).__name__
            return row
@@ -221,7 +221,10 @@ jobs:
            link=urllib.parse.urljoin(url,links[0])
            if not link.startswith('https://nats-uk.ead-it.com/'):raise ValueError('unexpected host')
            docs={}
-           with zipfile.ZipFile(io.BytesIO(read_public(link,160000000))) as z:
+           with tempfile.TemporaryFile() as temp:
+            subprocess.run(['curl','-q','-fsSL','--proto','=https','--max-time','130','--max-filesize','1500000000',link],stdout=temp,timeout=140,check=True)
+            temp.seek(0)
+            z=zipfile.ZipFile(temp)
             for f in z.infolist():
              if f.file_size>6000000 or not f.filename.lower().endswith(('.htm','.html')):continue
              m=re.search(r'AD[-_. ]?2[-_. ]?(EG[A-Z]{2})\b',f.filename,re.I)
@@ -235,7 +238,104 @@ jobs:
            d=max(t for t in dates if t<=today);end=min(t for t in dates if t>today)
            if d not in url or state['Hong Kong'].get('error') or not check_ad('VHHH',read_public(url)):raise ValueError('verify HK edition')
            return {'VHHH':[stamp(d+'T00:00:00Z'),stamp(end+'T00:00:00Z'),url]}
+          def moments(anchor,day,hour,minute=0):
+           if not (1<=day<=31 and 0<=hour<=24 and 0<=minute<60) or hour==24 and minute:raise ValueError()
+           opts=[]
+           for shift in (-1,0,1):
+            m=anchor.month-1+shift
+            try:opts.append(datetime(anchor.year+m//12,m%12+1,day,tzinfo=timezone.utc)+timedelta(hours=hour,minutes=minute))
+            except ValueError:pass
+           return min(opts,key=lambda x:abs((x-anchor).total_seconds()))
+          def cycle_reports(taf,raw,now):
+           reports={}
+           for block in re.split(r'\n\s*\n',raw.replace('\r','')):
+            try:
+             date,txt=block.strip().split('\n',1)
+             anchor=datetime.strptime(date.strip(),'%Y/%m/%d %H:%M').replace(tzinfo=timezone.utc)
+             txt=' '.join(txt.split())
+             prefix=r'(?:TAF )?(?:(?:AMD|COR) )?' if taf else r'(?:(?:METAR|SPECI) )?'
+             m=re.match(prefix+r'([A-Z0-9]{4}) (\d\d)(\d\d)(\d\d)Z (.*)',txt)
+             if not m:continue
+             code=m[1];issued=moments(anchor,int(m[2]),int(m[3]),int(m[4]));ts=int(issued.timestamp())
+             if not 0<=now-ts<(36*3600 if taf else 5400) or ts<reports.get(code,[0])[0]:continue
+             if re.search(r'\b(CNL|NIL)\b',txt):reports[code]=[ts,None];continue
+             if taf:
+              f=re.match(r'(\d\d)(\d\d)/(\d\d)(\d\d) ',m[5])
+              if not f:continue
+              a=int(moments(issued,int(f[1]),int(f[2])).timestamp())
+              b=int(moments(issued,int(f[3]),int(f[4])).timestamp())
+              if not 0<b-a<=36*3600 or not -86400<a-ts<43200:continue
+              reports[code]=[ts,a,b,txt]
+             elif re.search(r'\b(?:VRB|\d{3})\d{2,3}(?:G\d{2,3})?(?:MPS|KT)\b',m[5]):reports[code]=[ts,txt]
+            except (ValueError,TypeError):continue
+           return reports
+          def supplement(feed):
+           now=int(time.time())
+           taf=feed=='TAF'
+           folder='forecasts/taf' if taf else 'observations/metar'
+           url='https://tgftp.nws.noaa.gov/data/'+folder+'/cycles/'
+           h=datetime.now(timezone.utc).hour
+           cycle=6 if taf else 1
+           v=state.get(feed,{})
+           primary=not v.get('error') and 0<=now-v.get('ok',0)<=780
+           data=dict(v['data']) if primary else {}
+           extra={}
+           for offset in ([0,-6,6] if taf else [0,-1,1]):
+            try:
+             path=url+f'{(h//cycle*cycle+offset)%24:02}Z.TXT'
+             for k,r in cycle_reports(taf,read_public(path).decode('ascii','replace'),now).items():
+              if r[0]>extra.get(k,[0])[0] or r[0]==extra.get(k,[0])[0] and r[1]==None:extra[k]=r
+            except Exception as e:print('::warning::Weather cycle unavailable',str(e)[:160])
+           changed=[]
+           for k,r in extra.items():
+            if r[1]==None and r[0]>=data.get(k,[0])[0]:data.pop(k,None);continue
+            if r[1]==None or (taf and not r[1]<=now<r[2]):continue
+            if k not in data:
+             data[k]=r;changed.append(k)
+           print(feed,'backup additions',len(changed))
+           if not primary and len(data)<500:return
+           if not primary:v=dict(ok=now,attempt=now,url=url,interval=600,error='')
+           v.update(data=data,backup=changed,secondary=url)
+           state[feed]=v
+          def gulf_ad():
+           output={}
+           for country,label in [('AE','UAE'),('OM','Oman')]:
+            try:
+             index=SOURCES[label][1];s=read_public(index).decode('utf8','replace')
+             if country=='AE':
+              matches=re.findall(r"""href=["']([^"']*AIRACs/\d{4}-P\d+/html/index-en-GB.html)["']>([^<]+)""",s,re.I)
+              editions=[(utcdate(d.strip(),'%d %b %Y'),p) for p,d in matches]
+             else:
+              matches=re.findall(r"""href=["']([^"']*final/(\d{4}-\d\d-\d\d)[^"']*/html/index-en-GB.html)["']""",s,re.I)
+              editions=[(utcdate(d,'%Y-%m-%d'),p) for p,d in matches]
+             when,path=max((ts,p) for ts,p in editions if ts<=time.time())
+             root=urllib.parse.urljoin(index,path)
+             if not root.startswith(index.split('/')[0]+'//'+index.split('/')[2]+'/'):continue
+             toc=urllib.parse.urljoin(root,'eAIP/'+('' if country=='OM' else '')+'eAIP-en-GB.html')
+             print('Package',label,root)
+             home=read_public(root).decode('utf8','replace')
+             links=re.findall(r"""(?:src|href)=["']([^"']+\.html)["']""",home,re.I)
+             print('Package navigation',label,links[:6])
+             for rel in links:
+              if 'toc' not in rel.lower():continue
+              contents=urllib.parse.urljoin(root,rel)
+              if not contents.startswith(root.rsplit('/',1)[0]+'/'):continue
+              doc=read_public(contents).decode('utf8','replace')
+              refs=re.findall(r"""href=["']([^"'#]+\.html)""",doc,re.I)
+              print(label,'AD links',[x for x in refs if 'AD-2' in x][:2])
+              for ref in dict.fromkeys(refs):
+               match=re.search(r'AD[-_. ]?2[-_. ]?((?:OM|OO)[A-Z]{2})\b',ref,re.I)
+               if not match:continue
+               code=match[1].upper();url=urllib.parse.urljoin(contents,ref)
+               if not url.startswith(root.rsplit('/',1)[0]+'/') or code in output:continue
+               time.sleep(0.5)
+               if check_ad(code,read_public(url)):output[code]=[when,int(time.time())+21600,url]
+            except Exception as e:print('::warning::',label,str(e)[:180])
+           return output
+
           def audit():
+           for feed in ('METAR','TAF'):
+            if state.get(feed,{}).get('error') or not state.get(feed,{}).get('secondary'):supplement(feed)
            now=int(time.time())
            fingerprint='iqzN3k0+eqLPldgAq0RkYuK3xf5xFFBFpAwgPbYUzPQ='
            old=state.get('airports',{})
@@ -252,9 +352,10 @@ jobs:
            for lat in range(50,55):
             bulletins.update(safe(pib,f'https://pibs.nats.co.uk/operational/pibs/pib{lat}n.shtml'))
            ad=old.get('ad',{});checked=old.get('adChecked',0)
-           if now-checked>=21600 or any(v[1]<=now for v in ad.values()):
-            ad={**safe(uk_ad),**safe(hk_ad)}
+           if old.get("schema")!=2 or now-checked>=21600 or any(v[1]<=now for v in ad.values()):
+            ad={**safe(uk_ad),**safe(hk_ad),**safe(gulf_ad)}
             checked=now
+           now=int(time.time())
            for key,row in rows.items():
             def lookup(feed):
              v=state.get(feed,{})
@@ -264,7 +365,7 @@ jobs:
             row.extend([bool(m and 0<=now-m[0]<5400),bool(t and t[1]<=now<t[2]),bool(n and n[0]<=now<n[1]),bool(a and a[0]<=now<a[1])])
            counts={label:sum(v[i] for v in rows.values()) for i,label in enumerate(['METAR','TAF','PIB section','AD section'],2)}
            print('Airport audit',len(rows),counts,'HKG',rows.get('VHHH'),'LHR',rows.get('EGLL'))
-           state['airports']=dict(atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
+           state['airports']=dict(schema=2,atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
 
           state=json.loads(CACHE.read_bytes()) if CACHE.exists() else {}
           previous=state.get('FAA areas',{}).get('data',[])
