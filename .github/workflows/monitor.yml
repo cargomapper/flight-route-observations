@@ -372,15 +372,13 @@ jobs:
             item=next(f for f in archive.infolist() if f.filename.split('/')[-1]==name and f.file_size<120000000)
             return csv.DictReader(io.TextIOWrapper(archive.open(item),encoding='utf-8-sig',errors='replace'))
            airports=records('APT_BASE.csv');runways=records('APT_RWY.csv')
-           print('FAA columns',airports.fieldnames[:10],airports.fieldnames[-12:],runways.fieldnames[:13],flush=True)
-           print('FAA sample',next(records('APT_BASE.csv'))['EFF_DATE'])
            def valid(row):
-            return row['EFF_DATE'] in [current,datetime.fromtimestamp(start,timezone.utc).strftime('%m/%d/%Y')]
-           strips={r['ARPT_ID'] for r in runways if valid(r) and float(r['RWY_LEN'] or 0)>0}
+            return row['EFF_DATE'] in [current,current.replace("-","/"),datetime.fromtimestamp(start,timezone.utc).strftime('%m/%d/%Y')]
+           strips={(r['SITE_NO'],r['ARPT_ID']) for r in runways if valid(r) and float(r['RWY_LEN'] or 0)>0}
            result={}
            for r in airports:
             local=r['ARPT_ID']
-            if not valid(r) or local not in strips:continue
+            if not valid(r) or (r['SITE_NO'],local) not in strips:continue
             for code in (r['ICAO_ID'],local):
              if code in rows and rows[code][1] in ('US','PR','GU','VI','AS','MP'):
               result[code]=[start,end,source,'FAA NASR airport and runway record']
@@ -420,10 +418,6 @@ jobs:
             ad={**safe(uk_ad),**safe(hk_ad),**safe(gulf_ad,rows)}
             checked=now
            elif old.get("schema")!=6:ad.update(safe(gulf_ad,rows))
-           faa=old.get('faa',{});faa_check=old.get('faaChecked',0)
-           if now-faa_check>=21600 or not faa or any(v[1]<=now for v in faa.values()):
-            faa=safe(faa_airports,rows,now)
-            faa_check=now
            faa=old.get('faa',{});faa_check=old.get('faaChecked',0)
            if now-faa_check>=21600 or not faa or any(v[1]<=now for v in faa.values()):
             faa=safe(faa_airports,rows,now)
