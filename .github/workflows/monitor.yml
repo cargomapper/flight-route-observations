@@ -199,14 +199,68 @@ jobs:
            if sum(a<=time.time()<b for _,a,b,_ in out.values())<500:raise ValueError('incomplete TAF')
            return out
           def utcdate(s,fmt):return int(datetime.strptime(s,fmt).replace(tzinfo=timezone.utc).timestamp())
-          def pib(url):
+          # Derived quality counts only. No notice text, operational status or schedule inference.
+          def notice_stats(section,a,b,now):
+           parts=re.split(r'\bQ\s*\)\s*',section)
+           if len(parts)==1:
+            return {'status':'noMatch' if 'No information received or matching the query' in section else 'unparsed'}
+           if 'No information received or matching the query' in section or section.count('FROM:')!=len(parts)-1:
+            return {'status':'unparsed'}
+           dt=r'\d{2} [A-Z]{3} \d{4} \d{2}:\d{2}'
+           q=r'[A-Z]{4}/Q[A-Z]{4}/[A-Z]+/[A-Z]+/[A-Z]+/\d{3}/\d{3}/\d{4}[NS]\d{5}[EW]\d{3}\s+'
+           footer=r'\b([A-Z]\d{4}/\d{2})\s+FROM:\s*('+dt+r')\s+TO:\s*(PERM|'+dt+r')(?=\s|$)'
+           seen=set()
+           stats=dict(status='dated',records=0,future=0,ended=0,permanent=0,scheduled=0)
+           for part in parts[1:]:
+            head=re.match(q,part);m=re.search(footer,part)
+            if not head or not m or m[1] in seen or not re.search('[A-Z]{2}',part[head.end():m.start()]):
+             return {'status':'unparsed'}
+            try:
+             start=utcdate(m[2],'%d %b %Y %H:%M')
+             end=None if m[3]=='PERM' else utcdate(m[3],'%d %b %Y %H:%M')
+            except ValueError:return {'status':'unparsed'}
+            if start>=b or (end is not None and end<=max(a,start)):
+             return {'status':'unparsed'}
+            seen.add(m[1])
+            stats['records']+=1
+            stats['future']+=int(start>now)
+            stats['ended']+=int(end is not None and end<=now)
+            stats['permanent']+=int(end is None)
+            stats['scheduled']+=int('SCHEDULE:' in part[m.end():])
+           return stats
+
+          def section_stats(s,codes,a,b,now):
+           body=s.partition('Legend:')[2].partition('END OF PIB')
+           if not body[1] or len(codes)!=len(set(codes)):return {}
+           # Require every heading in the declared order. Ignore incidental ICAOs in prose.
+           pat=r'\b('+'|'.join(codes)+r')\s*[-–]\s+'
+           parts=re.split(pat,body[0])
+           if parts[1::2]!=codes:return {}
+           return {code:notice_stats(section,a,b,now) for code,section in zip(codes,parts[2::2])}
+
+          def pib(url,evidence):
            s=clean(read_public(url).decode('utf8','replace'))
            dates=re.findall(r'\d{2} [A-Z]{3} \d{4} \d{2}:\d{2}',s.partition('VALIDITY')[2])[:2]
            a,b=[utcdate(t,'%d %b %Y %H:%M') for t in dates]
-           if not a<=time.time()<b or b-a>86400:raise ValueError('outside bulletin window '+str(dates))
+           now=int(time.time())
+           if not a<=now<b or b-a>86400:raise ValueError('outside bulletin window '+str(dates))
            codes=re.findall(r'\b[A-Z]{4}\b',s.partition('Aerodromes:')[2].partition('Legend:')[0][:1300])
            if not codes or 'AERODROME' not in s:raise ValueError('missing scope')
-           return {c:[a,b,url] for c in codes if re.search(r'\b'+c+r'\s*[-–]',s)}
+           sections={c:[a,b,url] for c in codes if re.search(r'\b'+c+r'\s*[-–]',s)}
+           parsed=section_stats(s,codes,a,b,now)
+           if not parsed:print('::warning::PIB structure unconfirmed',url)
+           for c in sections:
+            evidence[c]=dict(parsed.get(c,{'status':'unparsed'}),sampled=now,recheckBy=min(b,a+3600))
+           return sections
+
+          def summarize_pib(evidence,rows,bulletins,now):
+           result={k:v for k,v in evidence.items() if k in rows and bulletins[k][0]<=now<bulletins[k][1]}
+           counts={s:sum(v['status']==s for v in result.values()) for s in ('dated','noMatch','unparsed')}
+           counts['records']=sum(v.get('records',0) for v in result.values())
+           counts['recheckDue']=sum(now>=v['recheckBy'] for v in result.values())
+           counts['datedWithinHour']=sum(v['status']=='dated' and now<v['recheckBy'] for v in result.values())
+           print('PIB evidence at sampling (includes older bulletins, no clearance)',counts)
+           return dict(byAirport=result,counts=counts,note='NATS contingency snapshots only. No match is unknown. Dates checked against bulletin window. Schedules, cancellations and applicability unverified. Confirm with primary AIS.')
           def check_ad(key,html):
            s=clean(html.decode('utf8','replace')).upper().replace('–','-');s=re.sub(r'\s+',' ',s).replace('AD-2','AD 2')
            return bool(re.search(r'\b'+key+r'\s*AD\s*2\s*\.\s*1\b',s) and re.search(r'AD\s*2\s*\.\s*12\b',s))
@@ -229,8 +283,11 @@ jobs:
             for f in z.infolist():
              if f.file_size>6000000 or not f.filename.lower().endswith(('.htm','.html')):continue
              m=re.search(r'AD[-_. ]?2[-_. ]?(EG[A-Z]{2})\b',f.filename,re.I)
-             if m and check_ad(m[1].upper(),z.read(f)):docs[m[1].upper()]=[stamp(d+'T00:00:00Z'),stamp(end+'T00:00:00Z'),url]
-            print('UK archive',len(docs),[n for n in z.namelist() if 'EGLL' in n][:2])
+             if not m:continue
+             if not re.search(r'(?:^|/)'+re.escape(d)+r'-AIRAC/html/eAIP/EG-AD-2\.'+m[1]+r'-en-GB\.html?$',f.filename,re.I):continue
+             if check_ad(m[1].upper(),z.read(f)):docs[m[1].upper()]=[stamp(d+'T00:00:00Z'),stamp(end+'T00:00:00Z'),url]
+            if 'EGLL' not in docs:raise ValueError('UK archive edition or airport structure unconfirmed')
+            print('UK archive',d,end,len(docs),[n for n in z.namelist() if 'EGLL' in n][:2])
            return docs
           def hk_ad():
            url='https://www.ais.gov.hk/eaip_20261126/2026-12-24-000000/html/eAIP/VH-AD-2-VHHH-en-US.html'
@@ -410,14 +467,13 @@ jobs:
            def safe(f,*args):
             try:return f(*args)
             except Exception as e:print('::warning::',f.__name__,str(e)[:230]);return {}
-           bulletins={}
+           bulletins={};evidence={}
            for lat in range(50,55):
-            bulletins.update(safe(pib,f'https://pibs.nats.co.uk/operational/pibs/pib{lat}n.shtml'))
+            bulletins.update(safe(pib,f'https://pibs.nats.co.uk/operational/pibs/pib{lat}n.shtml',evidence))
            ad=old.get('ad',{});checked=old.get('adChecked',0)
-           if now-checked>=21600 or not checked:
+           if now-checked>=21600 or not checked or old.get('schema')!=7:
             ad={**safe(uk_ad),**safe(hk_ad),**safe(gulf_ad,rows)}
             checked=now
-           elif old.get("schema")!=6:ad.update(safe(gulf_ad,rows))
            faa=old.get('faa',{});faa_check=old.get('faaChecked',0)
            if now-faa_check>=21600 or not faa or any(v[1]<=now for v in faa.values()):
             faa=safe(faa_airports,rows,now)
@@ -432,7 +488,7 @@ jobs:
             row.extend([bool(m and 0<=now-m[0]<5400),bool(t and t[1]<=now<t[2]),bool(n and n[0]<=now<n[1]),bool(a and a[0]<=now<a[1]),bool(key in faa and faa[key][0]<=now<faa[key][1])])
            counts={label:sum(v[i] for v in rows.values()) for i,label in enumerate(['METAR','TAF','PIB section','AD section','FAA record'],2)}
            print('Airport audit',len(rows),counts,'HKG',rows.get('VHHH'),'LHR',rows.get('EGLL'))
-           state['airports']=dict(faa=faa,faaChecked=faa_check,regions=region_report(rows),schema=6,atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
+           state['airports']=dict(pibEvidence=summarize_pib(evidence,rows,bulletins,now),faa=faa,faaChecked=faa_check,regions=region_report(rows),schema=7,atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
 
           state=json.loads(CACHE.read_bytes()) if CACHE.exists() else {}
           previous=state.get('FAA areas',{}).get('data',[])
