@@ -191,10 +191,14 @@ jobs:
             try:
              key=r['station_id'];txt=' '.join(r['raw_text'].split())
              if not re.fullmatch('[A-Z0-9]{4}',key) or not re.match(r'^(?:TAF )?(?:(?:AMD|COR) )?'+key+r' \d{6}Z\b',txt):continue
-             issued,start,end=map(stamp,[r['issue_time'],r['valid_time_from'],r['valid_time_to']])
-             if issued>time.time()+300 or issued<time.time()-36*3600 or not start<end<=start+36*3600:continue
-             if re.search(r'\b(?:NIL|CNL)\b',txt):end=0
-             if issued>out.get(key,[0])[0]:out[key]=[issued,start,end,txt]
+             issued=stamp(r['issue_time'])
+             previous=out.get(key,[0])[0]
+             if issued>time.time()+300 or issued<time.time()-36*3600 or issued<previous:continue
+             # A cancellation may omit validity. Suppress conflicting reports at the same issue time.
+             if re.search(r'\b(?:NIL|CNL)\b',txt):
+              out[key]=[issued,issued,0,txt];continue
+             start,end=map(stamp,[r['valid_time_from'],r['valid_time_to']])
+             if issued>previous and start<end<=start+36*3600:out[key]=[issued,start,end,txt]
             except (KeyError,AttributeError,TypeError,ValueError):continue
            if sum(a<=time.time()<b for _,a,b,_ in out.values())<500:raise ValueError('incomplete TAF')
            return out
@@ -260,6 +264,7 @@ jobs:
            counts['recheckDue']=sum(now>=v['recheckBy'] for v in result.values())
            counts['datedWithinHour']=sum(v['status']=='dated' and now<v['recheckBy'] for v in result.values())
            print('PIB evidence at sampling (includes older bulletins, no clearance)',counts)
+           print('PIB sections requiring parser review',sorted(k for k,v in result.items() if v['status']=='unparsed'))
            return dict(byAirport=result,counts=counts,note='NATS contingency snapshots only. No match is unknown. Dates checked against bulletin window. Schedules, cancellations and applicability unverified. Confirm with primary AIS.')
           def check_ad(key,html):
            s=clean(html.decode('utf8','replace')).upper().replace('–','-');s=re.sub(r'\s+',' ',s).replace('AD-2','AD 2')
@@ -317,6 +322,7 @@ jobs:
              code=m[1];issued=moments(anchor,int(m[2]),int(m[3]),int(m[4]));ts=int(issued.timestamp())
              if not 0<=now-ts<(36*3600 if taf else 5400) or ts<reports.get(code,[0])[0]:continue
              if re.search(r'\b(CNL|NIL)\b',txt):reports[code]=[ts,None];continue
+             if reports.get(code)==[ts,None]:continue
              if taf:
               f=re.match(r'(\d\d)(\d\d)/(\d\d)(\d\d) ',m[5])
               if not f:continue
@@ -355,9 +361,10 @@ jobs:
            if not primary:v=dict(ok=now,attempt=now,url=url,interval=600,error='')
            v.update(data=data,backup=changed,secondary=url)
            state[feed]=v
-          def gulf_ad(rows):
+          def gulf_ad(rows,retry=None):
            output={}
            for country,label in [('AE','UAE'),('OM','Oman')]:
+            if not any(r[1]==country for r in rows.values()):continue
             try:
              index=SOURCES[label][1];s=read_public(index).decode('utf8','replace')
              if country=='AE':
@@ -405,7 +412,9 @@ jobs:
                time.sleep(0.5)
                try:
                 if check_ad(code,read_public(url)):output[code]=[when,int(time.time())+21600,url,'linked section only']
-               except subprocess.SubprocessError:continue
+               except subprocess.SubprocessError:
+                print('AD download incomplete',code)
+                if retry is not None:retry.add(code)
               print(label,'AD example',list(output)[:16])
             except Exception as e:print('::warning::',label,str(e)[:180])
            return output
@@ -471,9 +480,18 @@ jobs:
            for lat in range(50,55):
             bulletins.update(safe(pib,f'https://pibs.nats.co.uk/operational/pibs/pib{lat}n.shtml',evidence))
            ad=old.get('ad',{});checked=old.get('adChecked',0)
-           if now-checked>=21600 or not checked or old.get('schema')!=7:
-            ad={**safe(uk_ad),**safe(hk_ad),**safe(gulf_ad,rows)}
+           retry=set()
+           if now-checked>=21600 or not checked or old.get('schema') not in (7,8):
+            ad={**safe(uk_ad),**safe(hk_ad),**safe(gulf_ad,rows,retry)}
             checked=now
+           else:
+            # One retry of missing Gulf sections. Never extend a cached section's lifetime.
+            pending=old.get('adRetry',[]) if old.get('schema')==8 else rows
+            missing={k:rows[k] for k in pending if k in rows and k not in ad and rows[k][1] in ('AE','OM')}
+            if missing:
+             recovered=safe(gulf_ad,missing)
+             ad.update(recovered)
+             print('Gulf section retry recovered',sorted(recovered))
            faa=old.get('faa',{});faa_check=old.get('faaChecked',0)
            if now-faa_check>=21600 or not faa or any(v[1]<=now for v in faa.values()):
             faa=safe(faa_airports,rows,now)
@@ -485,10 +503,10 @@ jobs:
              if v.get('error') or not 0<=now-v.get('ok',0)<=780:return None
              return v.get('data',{}).get(key)
             m=lookup('METAR');t=lookup('TAF');n=bulletins.get(key);a=ad.get(key)
-            row.extend([bool(m and 0<=now-m[0]<5400),bool(t and t[1]<=now<t[2]),bool(n and n[0]<=now<n[1]),bool(a and a[0]<=now<a[1]),bool(key in faa and faa[key][0]<=now<faa[key][1])])
+            row.extend([bool(m and 0<=now-m[0]<5400),bool(t and t[0]<=now and t[1]<=now<t[2]),bool(n and n[0]<=now<n[1]),bool(a and a[0]<=now<a[1]),bool(key in faa and faa[key][0]<=now<faa[key][1])])
            counts={label:sum(v[i] for v in rows.values()) for i,label in enumerate(['METAR','TAF','PIB section','AD section','FAA record'],2)}
            print('Airport audit',len(rows),counts,'HKG',rows.get('VHHH'),'LHR',rows.get('EGLL'))
-           state['airports']=dict(pibEvidence=summarize_pib(evidence,rows,bulletins,now),faa=faa,faaChecked=faa_check,regions=region_report(rows),schema=7,atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
+           state['airports']=dict(pibEvidence=summarize_pib(evidence,rows,bulletins,now),faa=faa,faaChecked=faa_check,regions=region_report(rows),schema=8,adRetry=sorted(retry),atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
 
           state=json.loads(CACHE.read_bytes()) if CACHE.exists() else {}
           previous=state.get('FAA areas',{}).get('data',[])
