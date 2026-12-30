@@ -233,6 +233,21 @@ jobs:
             stats['scheduled']+=int('SCHEDULE:' in part[m.end():])
            return stats
 
+          def airport_notice_stats(code,section,a,b,now):
+           # A trailing SNOWTAM has its own FROM time. Never treat it as a Q-line
+           # notice or infer runway status, expiry or applicability from its header.
+           if 'SNOWTAM' not in section:return notice_stats(section,a,b,now)
+           prefix,_,tail=section.partition('SNOWTAM')
+           result={'status':'unparsed','snowtam':'review'}
+           if not re.search(r'\s$',prefix) or re.search(r'SNOWTAM|\bQ\s*\)|\bTO:|\b[A-Z]\d{4}/\d{2}\b',tail) or tail.count('FROM:')!=1:
+            return result
+           m=re.match(r'\s+FROM:\s*(\d{2} [A-Z]{3} \d{4} \d{2}:\d{2})\s+([A-Z]{4})\s+(\d{8})\s+(?:0[1-9]|[12]\d|3[0-6])[LCR]?\s+(?:NR|[0-6])(?:/(?:NR|[0-6])){2}\s+\S+',tail)
+           if not m or m[2]!=code:return result
+           try:t=utcdate(m[1],'%d %b %Y %H:%M')
+           except ValueError:return result
+           if t>now or t>=b or datetime.fromtimestamp(t,timezone.utc).strftime('%m%d%H%M')!=m[3]:return result
+           return dict(notice_stats(prefix,a,b,now),snowtam='headerOnly',snowtamFrom=t)
+
           def section_stats(s,codes,a,b,now):
            body=s.partition('Legend:')[2].partition('END OF PIB')
            if not body[1] or len(codes)!=len(set(codes)):return {}
@@ -240,7 +255,7 @@ jobs:
            pat=r'\b('+'|'.join(codes)+r')\s*[-–]\s+'
            parts=re.split(pat,body[0])
            if parts[1::2]!=codes:return {}
-           return {code:notice_stats(section,a,b,now) for code,section in zip(codes,parts[2::2])}
+           return {code:airport_notice_stats(code,section,a,b,now) for code,section in zip(codes,parts[2::2])}
 
           def pib(url,evidence):
            s=clean(read_public(url).decode('utf8','replace'))
@@ -263,9 +278,11 @@ jobs:
            counts['records']=sum(v.get('records',0) for v in result.values())
            counts['recheckDue']=sum(now>=v['recheckBy'] for v in result.values())
            counts['datedWithinHour']=sum(v['status']=='dated' and now<v['recheckBy'] for v in result.values())
+           snow={k:v['snowtam'] for k,v in result.items() if 'snowtam' in v}
+           if snow:print('SNOWTAM separate from Q-line notices (runway conditions and validity unverified)',snow)
            print('PIB evidence at sampling (includes older bulletins, no clearance)',counts)
            print('PIB sections requiring parser review',sorted(k for k,v in result.items() if v['status']=='unparsed'))
-           return dict(byAirport=result,counts=counts,note='NATS contingency snapshots only. No match is unknown. Dates checked against bulletin window. Schedules, cancellations and applicability unverified. Confirm with primary AIS.')
+           return dict(byAirport=result,counts=counts,note='NATS contingency snapshots only. No match is unknown. Q-line dates checked against bulletin window. SNOWTAM headers only. Check runway reports separately. Schedules, cancellations and applicability unverified. Confirm with primary AIS.')
           def check_ad(key,html):
            s=clean(html.decode('utf8','replace')).upper().replace('–','-');s=re.sub(r'\s+',' ',s).replace('AD-2','AD 2')
            return bool(re.search(r'\b'+key+r'\s*AD\s*2\s*\.\s*1\b',s) and re.search(r'AD\s*2\s*\.\s*12\b',s))
