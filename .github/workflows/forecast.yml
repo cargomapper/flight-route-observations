@@ -2,7 +2,7 @@ name: Global wind forecast
 on:
   push:
     branches: [main]
-    paths: [forecast.py, .github/workflows/forecast.yml]
+    paths: [forecast.py, charter_winds.py, .github/workflows/forecast.yml]
   schedule:
     - cron: '14 * * * *'
   workflow_dispatch:
@@ -23,13 +23,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view global-winds || gh release create global-winds --latest=false --title 'Global winds for estimates' --notes 'NOAA GFS. Check issue time and validity before use.'
-          last=$(gh release download global-winds -p winds.json -O - | jq -r '.issue' || true)
+          gh release download global-winds -p winds.json --clobber || true
+          last=$(jq -r '.issue' winds.json 2>/dev/null || true)
+          if [[ "$last" =~ ^[0-9]+$ ]] && gh release download global-winds -p charter-v1.bin --clobber; then
+            packed=$(python3 -c 'import struct; b=open("charter-v1.bin","rb").read(); print(struct.unpack(">I",b[4:8])[0]*1000 if len(b)==2227696 and b[:4]==b"CMW1" else 0)')
+            if [[ "$packed" == "$last" ]]; then echo 'packed=yes' >> "$GITHUB_OUTPUT"; fi
+          fi
           if [[ "$last" =~ ^[0-9]+$ ]] && (( last == ($(date +%s)/21600-1)*21600000 )); then echo 'ready=yes' >> "$GITHUB_OUTPUT"; fi
+      - if: steps.cycle.outputs.ready != 'yes' || steps.cycle.outputs.packed != 'yes'
+        run: python3 -m pip install numpy eccodes
       - if: steps.cycle.outputs.ready != 'yes'
-        run: |
-          python3 -m pip install numpy eccodes
-          python3 forecast.py
+        run: python3 forecast.py
       - if: steps.cycle.outputs.ready != 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload global-winds winds.json --clobber
+      - name: Prepare compact charter wind grid
+        if: steps.cycle.outputs.ready != 'yes' || steps.cycle.outputs.packed != 'yes'
+        run: python3 charter_winds.py
+      - name: Publish validated charter winds
+        if: steps.cycle.outputs.ready != 'yes' || steps.cycle.outputs.packed != 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload global-winds charter-v1.bin --clobber
