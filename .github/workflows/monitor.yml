@@ -283,10 +283,61 @@ jobs:
            print('PIB evidence at sampling (includes older bulletins, no clearance)',counts)
            print('PIB sections requiring parser review',sorted(k for k,v in result.items() if v['status']=='unparsed'))
            return dict(byAirport=result,counts=counts,note='NATS contingency snapshots only. No match is unknown. Q-line dates checked against bulletin window. SNOWTAM headers only. Check runway reports separately. Schedules, cancellations and applicability unverified. Confirm with primary AIS.')
-          def check_ad(key,html):
-           s=clean(html.decode('utf8','replace')).upper().replace('–','-');s=re.sub(r'\s+',' ',s).replace('AD-2','AD 2')
-           return bool(re.search(r'\b'+key+r'\s*AD\s*2\s*\.\s*1\b',s) and re.search(r'AD\s*2\s*\.\s*12\b',s))
-          def uk_ad():
+          def ad_content(code,body):
+           # An AD section heading alone cannot establish that the runway table was read.
+           raw=body.decode('utf8','replace')
+           raw=re.sub(r'<!--.*?-->|<(script|style)\b[^>]*>.*?(?:</\1\s*>|\Z)',' ',raw,flags=re.S|re.I)
+           # Tag each table row before flattening so another section cannot supply a matching row.
+           marker='CMROW'+hashlib.sha256(body).hexdigest()[:16].upper()
+           positions=[]
+           def tag(m):
+            positions.append(m.end())
+            return m[0]+' '+marker+str(len(positions)-1)+' '
+           s=clean(re.sub(r'<tr\b[^>]*>',tag,raw,flags=re.I)).upper().replace('–','-').replace('AD-2','AD 2')
+           prefix=r'\b'+re.escape(code)+r'\s*AD\s*2\s*\.\s*'
+           if not re.search(prefix+r'1\b',s) or not re.search(r'\bAD\s*2\s*\.\s*12\b',s):return None
+           status={'runwayRows':0,'status':'sectionOnly'}
+           start=re.search(prefix+r'12\b\s*RUNWAY PHYSICAL CHARACTERISTICS\b',s)
+           if not start or not re.search(prefix+r'1\b',s[:start.start()]):return status
+           part=s[start.end():]
+           end=re.search(r'\b(?:[A-Z]{4}\s*)?AD\s*2\s*\.\s*\d+\b',part)
+           if not end:return status
+           part=part[:end.start()]
+           header=re.search(r'DIMENSIONS OF (?:THE )?(?:RWY|RUNWAY)\s*\(\s*M\s*\)',part)
+           if not header:return status
+           part=part[header.end():]
+           # Require an identifier, bearing and length x width in the same data row.
+           designator=r'(?:0[1-9]|[12][0-9]|3[0-6])[LRC]?'
+           rows=set()
+           for i in re.findall(marker+r'(\d+)\b',part):
+            index=int(i)
+            if index>=len(positions):continue
+            segment=raw[positions[index]:positions[index+1] if index+1<len(positions) else None]
+            tr,closed,*_=re.split(r'(</tr\s*>)',segment,1,flags=re.I)+['']
+            if not closed:continue
+            cols=[clean(x).upper() for x in re.findall(r'<td\b[^>]*>(.*?)</td\s*>',tr,re.S|re.I)]
+            if len(cols)<3 or not re.fullmatch(designator,cols[0]):continue
+            if not re.search(r'(?<![\d.])(?:[0-2]?\d?\d|3[0-5]\d|360)(?:\.\d+)?\s*°',cols[1]):continue
+            if not re.fullmatch(r'[1-9]\d{2,3}\s*[X×]\s*[1-9]\d{0,2}',cols[2]):continue
+            if ' '.join(cols[:3]) in part:rows.add(cols[0])
+           if rows:status.update(runwayRows=len(rows),status='runwayRow')
+           return status
+
+          def ad_evidence(rows,ad,details,now):
+           found={}
+           for code,rec in ad.items():
+            if code not in rows or not rec[0]<=now<rec[1]:continue
+            item=details.get(code)
+            if not item or item.get('url')!=rec[2] or not 0<=now-item['sampled']<21600:continue
+            found[code]=item
+           dated=[v for v in found.values() if v.get('editionFrom') is not None and v['editionFrom']<=now<v['editionUntil']]
+           counts=dict(sectionMatches=len(found),runwayRow=sum(v['runwayRows']>0 for v in found.values()),editionWindow=len(dated),rowAndWindow=sum(v['runwayRows']>0 for v in dated))
+           print('AIP content evidence',counts)
+           print('AIP section only, runway rows unconfirmed',sorted(k for k,v in found.items() if not v['runwayRows']))
+           print('AIP edition window unconfirmed',sorted(k for k,v in found.items() if v.get('editionFrom') is None))
+           return dict(byAirport=found,counts=counts,note='A runway row is a structural match in AD 2.12 only. Edition dates do not date every change. Gulf index dates and cache cutoffs are not effective dates. Check current AIP amendments, SUP and NOTAM with AIS before use.')
+
+          def uk_ad(details):
            url=SOURCES['UK'][1]
            s=read_public(url).decode('utf8','replace')
            dates=sorted(set(re.findall(r'Publications/(\d{4}-\d\d-\d\d)-AIRAC/html/',s)))
@@ -307,16 +358,24 @@ jobs:
              m=re.search(r'AD[-_. ]?2[-_. ]?(EG[A-Z]{2})\b',f.filename,re.I)
              if not m:continue
              if not re.search(r'(?:^|/)'+re.escape(d)+r'-AIRAC/html/eAIP/EG-AD-2\.'+m[1]+r'-en-GB\.html?$',f.filename,re.I):continue
-             if check_ad(m[1].upper(),z.read(f)):docs[m[1].upper()]=[stamp(d+'T00:00:00Z'),stamp(end+'T00:00:00Z'),url]
+             code=m[1].upper()
+             item=ad_content(code,z.read(f))
+             if item:
+              start,until=stamp(d+'T00:00:00Z'),stamp(end+'T00:00:00Z')
+              docs[code]=[start,until,url]
+              details[code]=dict(item,url=url,archive=link,member=f.filename,sampled=int(time.time()),editionFrom=start,editionUntil=until)
             if 'EGLL' not in docs:raise ValueError('UK archive edition or airport structure unconfirmed')
             print('UK archive',d,end,len(docs),[n for n in z.namelist() if 'EGLL' in n][:2])
            return docs
-          def hk_ad():
+          def hk_ad(details):
            url='https://www.ais.gov.hk/eaip_20261126/2026-12-24-000000/html/eAIP/VH-AD-2-VHHH-en-US.html'
            dates=sorted(set(r.split('effective ')[1] for r in state['Hong Kong']['data'] if 'effective ' in r))
            today=datetime.now(timezone.utc).date().isoformat()
            d=max(t for t in dates if t<=today);end=min(t for t in dates if t>today)
-           if d not in url or state['Hong Kong'].get('error') or not check_ad('VHHH',read_public(url)):raise ValueError('verify HK edition')
+           if '/'+d+'-000000/' not in url or state['Hong Kong'].get('error'):raise ValueError('verify HK edition')
+           item=ad_content('VHHH',read_public(url))
+           if not item:raise ValueError('verify HK section')
+           details['VHHH']=dict(item,url=url,sampled=int(time.time()),editionFrom=stamp(d+'T00:00:00Z'),editionUntil=stamp(end+'T00:00:00Z'))
            return {'VHHH':[stamp(d+'T00:00:00Z'),stamp(end+'T00:00:00Z'),url]}
           def moments(anchor,day,hour,minute=0):
            if not (1<=day<=31 and 0<=hour<=24 and 0<=minute<60) or hour==24 and minute:raise ValueError()
@@ -378,7 +437,7 @@ jobs:
            if not primary:v=dict(ok=now,attempt=now,url=url,interval=600,error='')
            v.update(data=data,backup=changed,secondary=url)
            state[feed]=v
-          def gulf_ad(rows,retry=None):
+          def gulf_ad(rows,details,retry=None):
            output={}
            for country,label in [('AE','UAE'),('OM','Oman')]:
             if not any(r[1]==country for r in rows.values()):continue
@@ -425,10 +484,16 @@ jobs:
                match=re.search(r'(?<![A-Z])((?:OM|OO)[A-Z]{2})(?![A-Z])',ref,re.I)
                if not match:continue
                code=match[1].upper();url=urllib.parse.urljoin(contents,ref)
-               if code not in rows or code in output or not url.startswith(root.rsplit('/',3)[0]+'/') or not url.endswith('/html/eAIP/AD-2.'+code+'-en-GB.html'):continue
+               if code not in rows or rows[code][1]!=country or code in output or not url.startswith(root.rsplit('/',3)[0]+'/') or not url.endswith('/html/eAIP/AD-2.'+code+'-en-GB.html'):continue
                time.sleep(0.5)
                try:
-                if check_ad(code,read_public(url)):output[code]=[when,int(time.time())+21600,url,'linked section only']
+                item=ad_content(code,read_public(url))
+                if item:
+                 sampled=int(time.time())
+                 cutoff=min([sampled+21600]+[ts for ts,_ in editions if ts>when])
+                 if not when<=sampled<cutoff:continue
+                 output[code]=[when,cutoff,url,'linked section only']
+                 details[code]=dict(item,url=url,sampled=sampled,indexUrl=root,indexDate=when,recheckBy=cutoff,editionFrom=None,editionUntil=None)
                except subprocess.SubprocessError:
                 print('AD download incomplete',code)
                 if retry is not None:retry.add(code)
@@ -498,15 +563,17 @@ jobs:
             bulletins.update(safe(pib,f'https://pibs.nats.co.uk/operational/pibs/pib{lat}n.shtml',evidence))
            ad=old.get('ad',{});checked=old.get('adChecked',0)
            retry=set()
-           if now-checked>=21600 or not checked or old.get('schema') not in (7,8):
-            ad={**safe(uk_ad),**safe(hk_ad),**safe(gulf_ad,rows,retry)}
+           details=old.get('adEvidence',{}).get('byAirport',{}).copy()
+           if not 0<=now-checked<21600 or not checked or old.get('schema')!=8 or 'adEvidence' not in old or any(v[1]<=now for v in ad.values()):
+            details={}
+            ad={**safe(uk_ad,details),**safe(hk_ad,details),**safe(gulf_ad,rows,details,retry)}
             checked=now
            else:
             # One retry of missing Gulf sections. Never extend a cached section's lifetime.
             pending=old.get('adRetry',[]) if old.get('schema')==8 else rows
             missing={k:rows[k] for k in pending if k in rows and k not in ad and rows[k][1] in ('AE','OM')}
             if missing:
-             recovered=safe(gulf_ad,missing)
+             recovered=safe(gulf_ad,missing,details)
              ad.update(recovered)
              print('Gulf section retry recovered',sorted(recovered))
            faa=old.get('faa',{});faa_check=old.get('faaChecked',0)
@@ -523,7 +590,7 @@ jobs:
             row.extend([bool(m and 0<=now-m[0]<5400),bool(t and t[0]<=now and t[1]<=now<t[2]),bool(n and n[0]<=now<n[1]),bool(a and a[0]<=now<a[1]),bool(key in faa and faa[key][0]<=now<faa[key][1])])
            counts={label:sum(v[i] for v in rows.values()) for i,label in enumerate(['METAR','TAF','PIB section','AD section','FAA record'],2)}
            print('Airport audit',len(rows),counts,'HKG',rows.get('VHHH'),'LHR',rows.get('EGLL'))
-           state['airports']=dict(pibEvidence=summarize_pib(evidence,rows,bulletins,now),faa=faa,faaChecked=faa_check,regions=region_report(rows),schema=8,adRetry=sorted(retry),atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
+           state['airports']=dict(adEvidence=ad_evidence(rows,ad,details,now),pibEvidence=summarize_pib(evidence,rows,bulletins,now),faa=faa,faaChecked=faa_check,regions=region_report(rows),schema=8,adRetry=sorted(retry),atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
 
           state=json.loads(CACHE.read_bytes()) if CACHE.exists() else {}
           previous=state.get('FAA areas',{}).get('data',[])
