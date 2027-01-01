@@ -277,12 +277,15 @@ jobs:
            counts={s:sum(v['status']==s for v in result.values()) for s in ('dated','noMatch','unparsed')}
            counts['records']=sum(v.get('records',0) for v in result.values())
            counts['recheckDue']=sum(now>=v['recheckBy'] for v in result.values())
-           counts['datedWithinHour']=sum(v['status']=='dated' and now<v['recheckBy'] for v in result.values())
+           for v in result.values():
+            v['freshAtSample']=v['sampled']<=now<v['recheckBy']
+           counts['datedWithinHour']=sum(v['status']=='dated' and v['freshAtSample'] for v in result.values())
+           counts['recordsWithinHour']=sum(v.get('records',0) for v in result.values() if v['freshAtSample'])
            snow={k:v['snowtam'] for k,v in result.items() if 'snowtam' in v}
            if snow:print('SNOWTAM separate from Q-line notices (runway conditions and validity unverified)',snow)
            print('PIB evidence at sampling (includes older bulletins, no clearance)',counts)
            print('PIB sections requiring parser review',sorted(k for k,v in result.items() if v['status']=='unparsed'))
-           return dict(byAirport=result,counts=counts,note='NATS contingency snapshots only. No match is unknown. Q-line dates checked against bulletin window. SNOWTAM headers only. Check runway reports separately. Schedules, cancellations and applicability unverified. Confirm with primary AIS.')
+           return dict(byAirport=result,counts=counts,note='NATS contingency snapshots only. Compare recheckBy with current UTC before use. Counts describe sampling time only. No match is unknown. Q-line dates checked against bulletin window. SNOWTAM headers only. Check runway reports separately. Schedules, cancellations and applicability unverified. Confirm with primary AIS.')
           def ad_content(code,body):
            # An AD section heading alone cannot establish that the runway table was read.
            raw=body.decode('utf8','replace')
@@ -329,13 +332,67 @@ jobs:
             if code not in rows or not rec[0]<=now<rec[1]:continue
             item=details.get(code)
             if not item or item.get('url')!=rec[2] or not 0<=now-item['sampled']<21600:continue
-            found[code]=item
+            deadline=min(rec[1],item['sampled']+21600)
+            found[code]=dict(item,recheckBy=deadline)
            dated=[v for v in found.values() if v.get('editionFrom') is not None and v['editionFrom']<=now<v['editionUntil']]
            counts=dict(sectionMatches=len(found),runwayRow=sum(v['runwayRows']>0 for v in found.values()),editionWindow=len(dated),rowAndWindow=sum(v['runwayRows']>0 for v in dated))
            print('AIP content evidence',counts)
            print('AIP section only, runway rows unconfirmed',sorted(k for k,v in found.items() if not v['runwayRows']))
            print('AIP edition window unconfirmed',sorted(k for k,v in found.items() if v.get('editionFrom') is None))
-           return dict(byAirport=found,counts=counts,note='A runway row is a structural match in AD 2.12 only. Edition dates do not date every change. Gulf index dates and cache cutoffs are not effective dates. Check current AIP amendments, SUP and NOTAM with AIS before use.')
+           return dict(byAirport=found,counts=counts,note='A runway row is a structural match in AD 2.12 only. Compare recheckBy with current UTC. Edition dates do not date every change. Gulf index dates and cache cutoffs are not effective dates. Check current AIP amendments, SUP and NOTAM with AIS before use.')
+
+          def uk_runway_check(code,raw):
+           # Conservative structural evidence only. Keep the table, units and each
+           # runway's designator/bearing/dimensions together. No inferred runway data.
+           raw=re.sub(r'<!--.*?-->|<(script|style)\b[^>]*>.*?(?:</\1\s*>|\Z)',' ',raw,flags=re.S|re.I)
+           flat=clean(raw).upper().replace('–','-').replace('AD-2','AD 2')
+           prefix=r'\b'+re.escape(code)+r'\s*AD\s*2\s*\.\s*'
+           title=prefix+r'12\b\s*(?:RWY|RUNWAY) PHYSICAL CHARACTERISTICS\b'
+           if not re.search(prefix+r'1\b',flat):return 0,'identity'
+           if not re.search(title,flat):return 0,'title'
+           if any(c!=code for c in re.findall(r'\b(EG[A-Z]{2})\s*AD\s*2\s*\.\s*(?:1|12)\b',flat)):return 0,'mixed airports'
+           # Preserve original rows by indexing tags before flattening the document.
+           marker='CMUK'+hashlib.sha256(raw.encode()).hexdigest()[:16].upper()
+           rows=[]
+           def mark(m):
+            rows.append(m[0])
+            return ' '+marker+str(len(rows)-1)+' '+m[0]+' '+marker+'END '
+           raw=re.sub(r'</?table\b[^>]*>',lambda m:' '+marker+('CLOSE' if m[0][1]=='/' else 'OPEN')+' ',raw,flags=re.I)
+           tagged=re.sub(r'<tr\b[^>]*>(?:(?!<tr\b).)*?</tr\s*>',mark,raw,flags=re.S|re.I)
+           s=clean(tagged).upper().replace('–','-').replace('AD-2','AD 2')
+           heads=list(re.finditer(title,s))
+           if len(heads)!=1:return 0,'ambiguous heading'
+           if not re.search(prefix+r'1\b',s[:heads[0].start()]):return 0,'order'
+           part=s[heads[0].end():]
+           end=re.search(r'\b(?:[A-Z]{4}\s*)?AD\s*2\s*\.\s*\d+\b',part)
+           if not end:return 0,'boundary'
+           part=part[:end.start()]
+           stage='headers'
+           found=set()
+           table=False
+           shape=[]
+           for m in re.finditer(marker+r'(?:(OPEN|CLOSE)|(\d+)\b.*?'+marker+r'END)',part,re.S):
+            if m[1]:
+             table=m[1]=='OPEN'
+             if not table and stage!='headers':break
+             continue
+            if not table:continue
+            cells=[clean(c).upper() for c in re.findall(r'<t[dh]\b[^>]*>(.*?)</t[dh]\s*>',rows[int(m[2])],re.I|re.S)]
+            if code=='EGLL' and len(shape)<4:
+             shape.append([re.sub('[A-Z]+','A',re.sub('[0-9]','9',c))[:42] for c in cells[:3]])
+            if len(cells)<3:continue
+            if re.search(r'\b(?:RWY|RUNWAY|DESIGNATIONS?)\b',cells[0]) and re.search(r'\b(?:BRG|BEARING|TRUE)\b',cells[1]) and re.search(r'\bDIMENSIONS?\b.*\b(?:RWY|RUNWAY)\b',cells[2]):
+             stage='designator' if re.search(r'\(\s*M\s*\)|\bMETRES\b',cells[2]) else 'units'
+             continue
+            if stage in ('headers','units'):continue
+            if not re.fullmatch(r'(?:0[1-9]|[12]\d|3[0-6])\s*[LRC]?',cells[0]):continue
+            if stage=='designator':stage='bearing'
+            if not re.search(r'^(?:(?:[0-2]?\d?\d|3[0-5]\d)(?:\.\d+)?|360(?:\.0+)?)\s*°',cells[1]):continue
+            stage='dimensions'
+            if not re.fullmatch(r'[1-9]\d{2,3}\s*M?\s*[X×]\s*[1-9]\d{0,2}\s*M?',cells[2]):continue
+            found.add(cells[0].replace(' ',''))
+           if shape and not found:print('UK example cell shapes',shape)
+           return len(found),'matched' if found else stage
 
           def uk_ad(details):
            url=SOURCES['UK'][1]
@@ -352,6 +409,7 @@ jobs:
            with tempfile.TemporaryFile() as temp:
             subprocess.run(['curl','-q','-fsSL','--proto','=https','--max-time','130','--max-filesize','1500000000',link],stdout=temp,timeout=140,check=True)
             temp.seek(0)
+            stages={}
             z=zipfile.ZipFile(temp)
             for f in z.infolist():
              if f.file_size>6000000 or not f.filename.lower().endswith(('.htm','.html')):continue
@@ -359,12 +417,18 @@ jobs:
              if not m:continue
              if not re.search(r'(?:^|/)'+re.escape(d)+r'-AIRAC/html/eAIP/EG-AD-2\.'+m[1]+r'-en-GB\.html?$',f.filename,re.I):continue
              code=m[1].upper()
-             item=ad_content(code,z.read(f))
+             body=z.read(f)
+             item=ad_content(code,body)
+             if item:
+              count,stage=uk_runway_check(code,body.decode('utf8','replace'))
+              stages[stage]=stages.get(stage,0)+1
+              item.update(runwayRows=count,status='runwayRow' if count else 'sectionOnly')
              if item:
               start,until=stamp(d+'T00:00:00Z'),stamp(end+'T00:00:00Z')
               docs[code]=[start,until,url]
               details[code]=dict(item,url=url,archive=link,member=f.filename,sampled=int(time.time()),editionFrom=start,editionUntil=until)
             if 'EGLL' not in docs:raise ValueError('UK archive edition or airport structure unconfirmed')
+            print('UK runway table checks',stages)
             print('UK archive',d,end,len(docs),[n for n in z.namelist() if 'EGLL' in n][:2])
            return docs
           def hk_ad(details):
@@ -564,20 +628,20 @@ jobs:
            ad=old.get('ad',{});checked=old.get('adChecked',0)
            retry=set()
            details=old.get('adEvidence',{}).get('byAirport',{}).copy()
-           if not 0<=now-checked<21600 or not checked or old.get('schema')!=8 or 'adEvidence' not in old or any(v[1]<=now for v in ad.values()):
+           if not 0<=now-checked<21600 or not checked or old.get('schema')!=9 or 'adEvidence' not in old or any(v[1]<=now for v in ad.values()):
             details={}
             ad={**safe(uk_ad,details),**safe(hk_ad,details),**safe(gulf_ad,rows,details,retry)}
             checked=now
            else:
             # One retry of missing Gulf sections. Never extend a cached section's lifetime.
-            pending=old.get('adRetry',[]) if old.get('schema')==8 else rows
+            pending=old.get('adRetry',[]) if old.get('schema')==9 else rows
             missing={k:rows[k] for k in pending if k in rows and k not in ad and rows[k][1] in ('AE','OM')}
             if missing:
              recovered=safe(gulf_ad,missing,details)
              ad.update(recovered)
              print('Gulf section retry recovered',sorted(recovered))
            faa=old.get('faa',{});faa_check=old.get('faaChecked',0)
-           if now-faa_check>=21600 or not faa or any(v[1]<=now for v in faa.values()):
+           if not 0<=now-faa_check<21600 or not faa or any(v[1]<=now for v in faa.values()):
             faa=safe(faa_airports,rows,now)
             faa_check=now
            now=int(time.time())
@@ -587,10 +651,10 @@ jobs:
              if v.get('error') or not 0<=now-v.get('ok',0)<=780:return None
              return v.get('data',{}).get(key)
             m=lookup('METAR');t=lookup('TAF');n=bulletins.get(key);a=ad.get(key)
-            row.extend([bool(m and 0<=now-m[0]<5400),bool(t and t[0]<=now and t[1]<=now<t[2]),bool(n and n[0]<=now<n[1]),bool(a and a[0]<=now<a[1]),bool(key in faa and faa[key][0]<=now<faa[key][1])])
+            row.extend([bool(m and 0<=now-m[0]<5400),bool(t and t[0]<=now and t[1]<=now<t[2]),bool(n and n[0]<=now<n[1]),bool(a and a[0]<=now<a[1] and 0<=now-details.get(key,{}).get('sampled',0)<21600),bool(key in faa and 0<=now-faa_check<21600 and faa[key][0]<=now<faa[key][1])])
            counts={label:sum(v[i] for v in rows.values()) for i,label in enumerate(['METAR','TAF','PIB section','AD section','FAA record'],2)}
            print('Airport audit',len(rows),counts,'HKG',rows.get('VHHH'),'LHR',rows.get('EGLL'))
-           state['airports']=dict(adEvidence=ad_evidence(rows,ad,details,now),pibEvidence=summarize_pib(evidence,rows,bulletins,now),faa=faa,faaChecked=faa_check,regions=region_report(rows),schema=8,adRetry=sorted(retry),atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
+           state['airports']=dict(adEvidence=ad_evidence(rows,ad,details,now),pibEvidence=summarize_pib(evidence,rows,bulletins,now),faa=faa,faaChecked=faa_check,regions=region_report(rows),schema=9,adRetry=sorted(retry),atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
 
           state=json.loads(CACHE.read_bytes()) if CACHE.exists() else {}
           previous=state.get('FAA areas',{}).get('data',[])
