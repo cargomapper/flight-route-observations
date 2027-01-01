@@ -378,18 +378,26 @@ jobs:
              continue
             if not table:continue
             cells=[clean(c).upper() for c in re.findall(r'<t[dh]\b[^>]*>(.*?)</t[dh]\s*>',rows[int(m[2])],re.I|re.S)]
-            if code=='EGLL' and len(shape)<4:
-             shape.append([re.sub('[A-Z]+','A',re.sub('[0-9]','9',c))[:42] for c in cells[:3]])
             if len(cells)<3:continue
             if re.search(r'\b(?:RWY|RUNWAY|DESIGNATIONS?)\b',cells[0]) and re.search(r'\b(?:BRG|BEARING|TRUE)\b',cells[1]) and re.search(r'\bDIMENSIONS?\b.*\b(?:RWY|RUNWAY)\b',cells[2]):
-             stage='designator' if re.search(r'\(\s*M\s*\)|\bMETRES\b',cells[2]) else 'units'
+             if re.search(r'\b(?:FT|FEET)\b',cells[2]):return 0,'other units'
+             metres=bool(re.search(r'\(\s*M\s*\)|\bMETRES\b',cells[2]))
+             stage='designator'
              continue
-            if stage in ('headers','units'):continue
+            if stage=='headers':continue
+            # The UK eAIP embeds semicolon-delimited field references beside values.
+            # Strip only standalone metadata tokens, never bare numbers or units.
+            cells=[' '.join(re.sub(r'(?<!\S)[A-Z]+(?:_[A-Z]+)*;[A-Z]+(?:_[A-Z]+)+;[0-9]+(?!\S)',' ',c).split()) for c in cells[:3]]
+            if code=='EGLL' and len(shape)<3:
+             shape.append([re.sub(r'\b(?!M\b|X\b)[A-Z_]+','A',re.sub('[0-9]','9',c))[:65] for c in cells])
             if not re.fullmatch(r'(?:0[1-9]|[12]\d|3[0-6])\s*[LRC]?',cells[0]):continue
             if stage=='designator':stage='bearing'
-            if not re.search(r'^(?:(?:[0-2]?\d?\d|3[0-5]\d)(?:\.\d+)?|360(?:\.0+)?)\s*°',cells[1]):continue
+            if not re.fullmatch(r'(?:(?:[0-2]?\d?\d|3[0-5]\d)(?:\.\d+)?|360(?:\.0+)?)\s*°(?:\s*T)?',cells[1]):continue
             stage='dimensions'
-            if not re.fullmatch(r'[1-9]\d{2,3}\s*M?\s*[X×]\s*[1-9]\d{0,2}\s*M?',cells[2]):continue
+            dims=re.fullmatch(r'[1-9]\d{2,3}\s*(M?)\s*[X×]\s*[1-9]\d{0,2}\s*(M?)',cells[2])
+            if not dims:continue
+            if not metres and not dims[2]:stage='units';continue
+            if dims[1] and not dims[2]:continue
             found.add(cells[0].replace(' ',''))
            if shape and not found:print('UK example cell shapes',shape)
            return len(found),'matched' if found else stage
@@ -628,13 +636,21 @@ jobs:
            ad=old.get('ad',{});checked=old.get('adChecked',0)
            retry=set()
            details=old.get('adEvidence',{}).get('byAirport',{}).copy()
-           if not 0<=now-checked<21600 or not checked or old.get('schema')!=9 or 'adEvidence' not in old or any(v[1]<=now for v in ad.values()):
+           if not 0<=now-checked<21600 or not checked or old.get('schema') not in (9,10) or 'adEvidence' not in old or any(v[1]<=now for v in ad.values()):
             details={}
             ad={**safe(uk_ad,details),**safe(hk_ad,details),**safe(gulf_ad,rows,details,retry)}
             checked=now
            else:
+            if old.get('schema')==9:
+             # Recheck just the UK archive on migration. Keep other expiry times.
+             uk={}
+             docs=safe(uk_ad,uk)
+             if docs:
+              ad={k:v for k,v in ad.items() if not k.startswith('EG')}
+              ad.update(docs);details.update(uk)
+             else:checked=0
             # One retry of missing Gulf sections. Never extend a cached section's lifetime.
-            pending=old.get('adRetry',[]) if old.get('schema')==9 else rows
+            pending=old.get('adRetry',[]) if old.get('schema') in (9,10) else rows
             missing={k:rows[k] for k in pending if k in rows and k not in ad and rows[k][1] in ('AE','OM')}
             if missing:
              recovered=safe(gulf_ad,missing,details)
@@ -654,7 +670,7 @@ jobs:
             row.extend([bool(m and 0<=now-m[0]<5400),bool(t and t[0]<=now and t[1]<=now<t[2]),bool(n and n[0]<=now<n[1]),bool(a and a[0]<=now<a[1] and 0<=now-details.get(key,{}).get('sampled',0)<21600),bool(key in faa and 0<=now-faa_check<21600 and faa[key][0]<=now<faa[key][1])])
            counts={label:sum(v[i] for v in rows.values()) for i,label in enumerate(['METAR','TAF','PIB section','AD section','FAA record'],2)}
            print('Airport audit',len(rows),counts,'HKG',rows.get('VHHH'),'LHR',rows.get('EGLL'))
-           state['airports']=dict(adEvidence=ad_evidence(rows,ad,details,now),pibEvidence=summarize_pib(evidence,rows,bulletins,now),faa=faa,faaChecked=faa_check,regions=region_report(rows),schema=9,adRetry=sorted(retry),atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
+           state['airports']=dict(adEvidence=ad_evidence(rows,ad,details,now),pibEvidence=summarize_pib(evidence,rows,bulletins,now),faa=faa,faaChecked=faa_check,regions=region_report(rows),schema=10,adRetry=sorted(retry),atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
 
           state=json.loads(CACHE.read_bytes()) if CACHE.exists() else {}
           previous=state.get('FAA areas',{}).get('data',[])
