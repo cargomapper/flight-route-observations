@@ -573,37 +573,71 @@ jobs:
             except Exception as e:print('::warning::',label,str(e)[:180])
            return output
 
+          def faa_cycle(page,now):
+           # The Preview and Archives sections also contain 'Subscription effective'.
+           text=clean(re.sub(r'<!--.*?-->|<(script|style)\b[^>]*>.*?</\1\s*>',' ',page,flags=re.I|re.S))
+           dates=re.findall(r'\bCurrent\s+Subscription effective ([A-Za-z]+ \d{1,2}, \d{4})\s+Archives\b',text,re.I)
+           if len(dates)!=1:raise ValueError('FAA Current section ambiguous or missing')
+           start=utcdate(dates[0],'%B %d, %Y')
+           end=start+28*86400
+           # Date bounds for sampling only. Do not infer the operational changeover hour.
+           if not start<=now<end:raise ValueError('FAA Current date outside 28-day window')
+           return datetime.fromtimestamp(start,timezone.utc).date().isoformat(),start,end
+
+          def faa_rows(rows,airports,runways,current):
+           dates={current,current.replace('-','/'),datetime.strptime(current,'%Y-%m-%d').strftime('%m/%d/%Y')}
+           def site(r):
+            if r.get('EFF_DATE') not in dates:return None
+            pair=(r.get('SITE_NO'),r.get('ARPT_ID'))
+            if all(v and v.strip() and '\ufffd' not in v for v in pair):return pair
+           def positive(v):return bool(re.fullmatch('[1-9][0-9]{0,5}',v or ''))
+           strips={}
+           for r in runways:
+            key=site(r)
+            if not key or not positive(r.get('RWY_LEN')):continue
+            by_id=strips.setdefault(key,{})
+            ident=r.get('RWY_ID') or ''
+            if not re.fullmatch(r'(?:0[1-9]|[12][0-9]|3[0-6])[LRC]?/(?:0[1-9]|[12][0-9]|3[0-6])[LRC]?',ident):continue
+            left,right=ident.split('/')
+            if abs(int(left[:2])-int(right[:2]))!=18 or left[2:].translate(str.maketrans('LR','RL'))!=right[2:]:continue
+            dims=(r['RWY_LEN'],r.get('RWY_WIDTH'))
+            by_id.setdefault(ident,set()).add(dims)
+           matches={}
+           for r in airports:
+            key=site(r)
+            if key not in strips:continue
+            for code in (r.get('ICAO_ID'),r.get('ARPT_ID')):
+             if code and code in rows and rows[code][1] in ('US','PR','GU','VI','AS','MP'):
+              matches.setdefault(code,set()).add(key)
+           result={}
+           for code,sites in matches.items():
+            if len(sites)!=1:continue
+            ids=strips[next(iter(sites))]
+            result[code]=sum(len(pairs)==1 and positive(next(iter(pairs))[1]) for pairs in ids.values())
+           return result
+
           def faa_airports(rows,now):
            base='https://www.faa.gov/air_traffic/flight_info/aeronav/aero_data/NASR_Subscription/'
-           date=datetime.fromtimestamp(now,timezone.utc).date()
            page=read_public(base).decode('utf8','replace')
-           dates=[datetime.strptime(v,'%B %d, %Y').date().isoformat() for v in re.findall(r'Subscription effective ([A-Za-z]+ \d{1,2}, \d{4})',clean(page),re.I)]
-           if not dates:raise ValueError('FAA index date missing')
-           current=max(d for d in dates if d<=date.isoformat())
-           start=stamp(current+'T00:00:00Z')
-           end=start+28*86400
-           if not start<=now<end:raise ValueError('FAA edition expired')
+           current,start,end=faa_cycle(page,now)
            source=base+current+'/'
            page=read_public(source).decode('utf8','replace')
            link=re.search(r'https://nfdc\.faa\.gov/webContent/28DaySub/extra/\d{2}_[A-Za-z]{3}_\d{4}_APT_CSV\.zip',page)
            if not link or utcdate(link[0].split('/')[-1][:11],'%d_%b_%Y')!=start:raise ValueError('FAA archive date mismatch')
-           archive=zipfile.ZipFile(io.BytesIO(read_public(link[0],55000000)))
+           payload=read_public(link[0],55000000)
+           archive=zipfile.ZipFile(io.BytesIO(payload))
            def records(name):
-            item=next(f for f in archive.infolist() if f.filename.split('/')[-1]==name and f.file_size<120000000)
-            return csv.DictReader(io.TextIOWrapper(archive.open(item),encoding='utf-8-sig',errors='replace'))
-           airports=records('APT_BASE.csv');runways=records('APT_RWY.csv')
-           def valid(row):
-            return row['EFF_DATE'] in [current,current.replace("-","/"),datetime.fromtimestamp(start,timezone.utc).strftime('%m/%d/%Y')]
-           strips={(r['SITE_NO'],r['ARPT_ID']) for r in runways if valid(r) and float(r['RWY_LEN'] or 0)>0}
-           result={}
-           for r in airports:
-            local=r['ARPT_ID']
-            if not valid(r) or (r['SITE_NO'],local) not in strips:continue
-            for code in (r['ICAO_ID'],local):
-             if code in rows and rows[code][1] in ('US','PR','GU','VI','AS','MP'):
-              result[code]=[start,end,source,'FAA NASR airport and runway record']
-           if len(result)<500:raise ValueError('FAA airport or runway match incomplete '+str(len(result)))
-           return result
+            items=[f for f in archive.infolist() if f.filename.split('/')[-1]==name]
+            if len(items)!=1 or items[0].file_size>=120000000:raise ValueError('FAA archive member missing, duplicated or oversized')
+            return csv.DictReader(io.TextIOWrapper(archive.open(items[0]),encoding='utf-8-sig',errors='replace'))
+           runways=records('APT_RWY.csv')
+           if not {'RWY_ID','RWY_WIDTH'}<=set(runways.fieldnames or []):print('::warning::Review FAA runway schema',runways.fieldnames[:15])
+           counts=faa_rows(rows,records('APT_BASE.csv'),runways,current)
+           if len(counts)<500:raise ValueError('FAA airport or runway match incomplete '+str(len(counts)))
+           result={code:[start,end,source,'FAA NASR airport and runway record'] for code in counts}
+           return dict(records=result,evidence=dict(effectiveDate=current,archive=link[0],sha256=hashlib.sha256(payload).hexdigest(),
+            sampled=now,recheckBy=min(now+21600,end),dimensionRows=counts,
+            note='FAA Current edition, matching airport and positive-length runway rows by site, airport ID and date. Counts require paired runway identifiers and positive length and width. Zero means dimensions unconfirmed. Date bounds are for sampling only. Not AIP, NOTAM, runway availability or aircraft suitability.'))
 
           def region_report(rows):
            regions={}
@@ -657,10 +691,17 @@ jobs:
              ad.update(recovered)
              print('Gulf section retry recovered',sorted(recovered))
            faa=old.get('faa',{});faa_check=old.get('faaChecked',0)
-           if not 0<=now-faa_check<21600 or not faa or any(v[1]<=now for v in faa.values()):
-            faa=safe(faa_airports,rows,now)
-            faa_check=now
+           faa_info=old.get('faaEvidence',{})
+           if not faa or not faa_info or faa_check!=faa_info.get('sampled') or not faa_check<=now<faa_info.get('recheckBy',0) or any(not v[0]<=now<v[1] for v in faa.values()):
+            fresh=safe(faa_airports,rows,now)
+            faa=fresh.get('records',{});faa_info=fresh.get('evidence',{})
+            faa_check=now if faa else 0
            now=int(time.time())
+           if faa_info and now>=faa_info['recheckBy']:faa={};faa_info={};faa_check=0
+           if faa_info:
+            counts=faa_info['dimensionRows']
+            print('FAA Current edition',faa_info['effectiveDate'],'matched',len(counts),'with runway dimensions',sum(v>0 for v in counts.values()),'paired rows',sum(counts.values()),'examples',{k:counts.get(k) for k in ('KMIA','KJFK','PANC','TJSJ')})
+            if not any(counts.values()):print('::warning::FAA runway dimensions unconfirmed')
            for key,row in rows.items():
             def lookup(feed):
              v=state.get(feed,{})
@@ -670,7 +711,7 @@ jobs:
             row.extend([bool(m and 0<=now-m[0]<5400),bool(t and t[0]<=now and t[1]<=now<t[2]),bool(n and n[0]<=now<n[1]),bool(a and a[0]<=now<a[1] and 0<=now-details.get(key,{}).get('sampled',0)<21600),bool(key in faa and 0<=now-faa_check<21600 and faa[key][0]<=now<faa[key][1])])
            counts={label:sum(v[i] for v in rows.values()) for i,label in enumerate(['METAR','TAF','PIB section','AD section','FAA record'],2)}
            print('Airport audit',len(rows),counts,'HKG',rows.get('VHHH'),'LHR',rows.get('EGLL'))
-           state['airports']=dict(adEvidence=ad_evidence(rows,ad,details,now),pibEvidence=summarize_pib(evidence,rows,bulletins,now),faa=faa,faaChecked=faa_check,regions=region_report(rows),schema=10,adRetry=sorted(retry),atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
+           state['airports']=dict(adEvidence=ad_evidence(rows,ad,details,now),pibEvidence=summarize_pib(evidence,rows,bulletins,now),faa=faa,faaChecked=faa_check,faaEvidence=faa_info,regions=region_report(rows),schema=10,adRetry=sorted(retry),atlas=fingerprint,rows=rows,ad=ad,adChecked=checked,pib=bulletins,checked=now,counts=counts)
 
           state=json.loads(CACHE.read_bytes()) if CACHE.exists() else {}
           previous=state.get('FAA areas',{}).get('data',[])
